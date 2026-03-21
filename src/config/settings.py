@@ -118,6 +118,9 @@ NWS_USER_AGENT: str = os.getenv(
     "NWS_USER_AGENT", "KalshiWeatherBot/1.0 (configure NWS_USER_AGENT in .env)"
 )
 
+# How long to sleep between full market-scan cycles (seconds).
+CYCLE_INTERVAL_SECONDS: int = _get_int("CYCLE_INTERVAL_SECONDS", 300)  # 5 minutes
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------

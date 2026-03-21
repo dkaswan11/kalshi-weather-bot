@@ -22,6 +22,9 @@ herbie-data>=2024.3.0
 # Telegram monitoring
 python-telegram-bot>=20.7
 
+# Timezone handling
+pytz>=2024.1
+
 # Logging
 loguru>=0.7.0
 
