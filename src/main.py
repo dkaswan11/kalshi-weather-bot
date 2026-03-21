@@ -63,7 +63,7 @@ from src.monitoring.telegram_alerts import (
 from src.strategy.position_sizer import compute_bet_size
 from src.strategy.probability import bracket_probability
 from src.strategy.risk_manager import (
-    check_trade, Portfolio, Position, TradeRequest, RiskDecision,
+    check_trade, Portfolio, Position, TradeRequest, RiskDecision, CITY_COORDS,
 )
 from src.strategy.signals import generate_signal, Signal
 
@@ -195,6 +195,14 @@ class TradingBot:
 
         processed = skipped = errors = 0
         for market in markets:
+            # A previous market may have triggered the drawdown kill switch.
+            # Stop processing remaining markets in this cycle immediately.
+            if self._halt:
+                logger.critical(
+                    "TradingBot: HALT triggered mid-cycle — skipping remaining markets."
+                )
+                break
+
             try:
                 acted = self._process_market(market, metars)
                 if acted:
@@ -250,7 +258,6 @@ class TradingBot:
             )
 
         # Ensemble forecast → bracket probability.
-        from src.strategy.risk_manager import CITY_COORDS
         coords = CITY_COORDS.get(city)
         if coords is None:
             logger.warning("_process_market: no coords for city %r, skipping", city)
@@ -327,7 +334,7 @@ class TradingBot:
                                market.ticker, exc)
 
             fill = self._trader.execute(trade_signal, sizing, orderbook)
-        except RuntimeError as exc:
+        except Exception as exc:
             logger.error("%s: execution failed — %s", market.ticker, exc)
             send_error_alert(f"Execution failed for {market.ticker}: {exc}")
             return False
@@ -467,15 +474,9 @@ class TradingBot:
         if now_et.hour == 23 and now_et.minute >= 59:
             daily_pnl = self._logger.get_daily_pnl_cents(mode=self.mode)
             open_trades = self._logger.get_open_trades(mode=self.mode)
-
-            # Count today's settled outcomes (wins/losses).
-            # We approximate win/loss from pnl_cents > 0 vs == 0.
-            # For a more precise count we'd need a dedicated query, but this
-            # works for the summary message.
-            win_count  = 0
-            loss_count = 0
-            # Walk all today-settled outcomes via daily_pnl sign approach.
-            # Simple: use open_trades count as a proxy for unsettled.
+            win_count, loss_count = self._logger.get_daily_win_loss_counts(
+                mode=self.mode
+            )
             send_daily_summary(
                 date=today.isoformat(),
                 pnl_cents=daily_pnl,
@@ -507,39 +508,12 @@ class TradingBot:
 # ---------------------------------------------------------------------------
 
 def _count_consecutive_losses(trade_logger: TradeLogger, mode: str) -> int:
-    """
-    Count consecutive losses from the most recent settled trades.
-
-    A loss is a trade where the outcome pnl_cents == 0 (cost was already
-    deducted at buy time; no payout = loss). A win resets the counter.
-    """
-    # Use a raw SQL query to get the last few outcomes ordered by settled_at.
-    # We walk backwards until we hit a win or run out of records.
+    """Delegate to TradeLogger.get_consecutive_losses() — public API only."""
     try:
-        with trade_logger._conn() as conn:
-            rows = conn.execute(
-                """
-                SELECT o.won
-                FROM trade_outcomes o
-                JOIN trades t ON t.id = o.trade_id
-                WHERE t.mode = ?
-                ORDER BY o.settled_at DESC
-                LIMIT 10
-                """,
-                (mode,),
-            ).fetchall()
+        return trade_logger.get_consecutive_losses(mode=mode)
     except Exception as exc:
         logger.warning("_count_consecutive_losses: DB error — %s", exc)
         return 0
-
-    consecutive = 0
-    for row in rows:
-        if row[0] == 0:  # won = 0 → loss
-            consecutive += 1
-        else:
-            break  # win resets the streak
-
-    return consecutive
 
 
 # ---------------------------------------------------------------------------

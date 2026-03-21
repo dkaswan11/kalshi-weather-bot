@@ -606,3 +606,200 @@ def test_build_portfolio_balance_matches_paper_trader(tmp_path):
     bot = _make_bot(tmp_path, starting_balance=42_000)
     portfolio = bot._build_portfolio()
     assert portfolio.live_balance_cents == 42_000
+
+
+# ---------------------------------------------------------------------------
+# Win/loss counts in daily summary (bug fix: previously hardcoded to 0)
+# ---------------------------------------------------------------------------
+
+def test_daily_summary_sends_real_win_loss_counts(tmp_path):
+    """
+    The daily summary must send actual win/loss counts from the DB,
+    not the hardcoded zeros that were present before the fix.
+    """
+    bot = _make_bot(tmp_path)
+
+    # Log two trades and settle them — one win, one loss.
+    def _log():
+        return bot._logger.log_trade(
+            mode="paper", ticker="KXHIGH-CHI-20260715-73", city="chicago",
+            side="YES", price_cents=40, quantity=5, total_cost_cents=200,
+            edge=0.20, p_model=0.60, reason="x", status="simulated",
+        )
+
+    tid1 = _log()
+    tid2 = _log()
+    bot._logger.log_outcome(tid1, "yes", won=True,  pnl_cents=55.8)
+    bot._logger.log_outcome(tid2, "no",  won=False, pnl_cents=0.0)
+
+    import pytz
+    et = pytz.timezone("America/New_York")
+    fake_now = et.localize(datetime(2026, 7, 15, 23, 59, 0))
+
+    with patch("src.main.send_daily_summary") as mock_summary, \
+         patch("src.main.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_now
+        bot._maybe_send_daily_summary()
+
+    mock_summary.assert_called_once()
+    call_kwargs = mock_summary.call_args[1]
+    assert call_kwargs["win_count"] == 1
+    assert call_kwargs["loss_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# _halt stops mid-cycle processing (bug fix: was not checked between markets)
+# ---------------------------------------------------------------------------
+
+def test_halt_mid_cycle_stops_remaining_markets(tmp_path):
+    """
+    If _halt is set True by the first market's risk check, the second market
+    in the same cycle must NOT be processed.
+    """
+    from src.strategy.risk_manager import RiskDecision
+
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGH-CHI-20260715-70T75", yes_ask=35),
+        _market(ticker="KXHIGH-NYC-20260715-75T80", yes_ask=35),
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    halt_decision = RiskDecision(
+        approved=False,
+        reason="PERMANENT HALT: drawdown exceeded",
+        is_halt=True,
+    )
+
+    ensemble_call_count = [0]
+    def ensemble_side_effect(*args, **kwargs):
+        ensemble_call_count[0] += 1
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=ensemble_side_effect), \
+         patch("src.main.fetch_multiple_metars", return_value={}), \
+         patch("src.main.check_trade", return_value=halt_decision):
+        bot._run_cycle()
+
+    # With halt mid-cycle, only the first market should have fetched ensemble.
+    # The second market loop iteration should break immediately.
+    assert ensemble_call_count[0] == 1
+    assert bot._halt is True
+
+
+# ---------------------------------------------------------------------------
+# TradeLogger: new public methods
+# ---------------------------------------------------------------------------
+
+def test_get_daily_win_loss_counts_correct(tmp_path):
+    """get_daily_win_loss_counts() should return accurate counts."""
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+
+    def _log():
+        return tl.log_trade(
+            mode="paper", ticker="KXHIGH-CHI-20260715-73", city="chicago",
+            side="YES", price_cents=40, quantity=5, total_cost_cents=200,
+            edge=0.20, p_model=0.60, reason="x", status="simulated",
+        )
+
+    tid1 = _log()
+    tid2 = _log()
+    tid3 = _log()
+    tl.log_outcome(tid1, "yes", won=True,  pnl_cents=55.8)
+    tl.log_outcome(tid2, "yes", won=True,  pnl_cents=55.8)
+    tl.log_outcome(tid3, "no",  won=False, pnl_cents=0.0)
+
+    wins, losses = tl.get_daily_win_loss_counts(mode="paper")
+    assert wins == 2
+    assert losses == 1
+
+
+def test_get_daily_win_loss_counts_zero_when_empty(tmp_path):
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+    wins, losses = tl.get_daily_win_loss_counts(mode="paper")
+    assert wins == 0
+    assert losses == 0
+
+
+def test_get_consecutive_losses_via_trade_logger(tmp_path):
+    """TradeLogger.get_consecutive_losses() should delegate correctly."""
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+
+    def _log():
+        return tl.log_trade(
+            mode="paper", ticker="KXHIGH-CHI-20260715-73", city="chicago",
+            side="YES", price_cents=40, quantity=5, total_cost_cents=200,
+            edge=0.20, p_model=0.60, reason="x", status="simulated",
+        )
+
+    tid1 = _log()
+    tid2 = _log()
+    tid3 = _log()
+    tl.log_outcome(tid1, "yes", won=True,  pnl_cents=55.8)  # win resets
+    tl.log_outcome(tid2, "no",  won=False, pnl_cents=0.0)   # loss
+    tl.log_outcome(tid3, "no",  won=False, pnl_cents=0.0)   # loss (most recent)
+
+    assert tl.get_consecutive_losses(mode="paper") == 2
+
+
+def test_get_consecutive_losses_filters_by_mode(tmp_path):
+    """Consecutive losses for 'live' mode should not count 'paper' trades."""
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+
+    tid = tl.log_trade(
+        mode="paper", ticker="KXHIGH-CHI-20260715-73", city="chicago",
+        side="YES", price_cents=40, quantity=5, total_cost_cents=200,
+        edge=0.20, p_model=0.60, reason="x", status="simulated",
+    )
+    tl.log_outcome(tid, "no", won=False, pnl_cents=0.0)
+
+    # No live trades — should be 0
+    assert tl.get_consecutive_losses(mode="live") == 0
+
+
+# ---------------------------------------------------------------------------
+# Orderbook price divergence warning (paper trader)
+# ---------------------------------------------------------------------------
+
+def test_paper_trader_logs_warning_on_large_divergence(tmp_path, caplog):
+    """
+    When orderbook price diverges > 5¢ from signal price, a warning should
+    be logged. The trade should still execute — divergence doesn't block it.
+    """
+    import logging
+    from src.execution.paper_trader import PaperTrader
+    from src.execution.trade_logger import TradeLogger
+    from src.data.kalshi_client import Orderbook
+    from src.strategy.signals import Signal, TradeSignal, EVResult
+    from src.strategy.position_sizer import SizingResult
+
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+    pt = PaperTrader(logger_instance=tl, starting_balance_cents=50_000)
+
+    # Signal price = 40¢, orderbook price = 100 - 34 = 66¢ → divergence = 26¢ >> 5¢
+    ev = EVResult(
+        side="YES", p_model=0.80, p_market=0.40, cost_cents=40,
+        gross_win_cents=60, net_win_cents=55.8, ev_cents=28.0, edge=0.70,
+        fee_cents=4.2,
+    )
+    signal = TradeSignal(
+        ticker="KXHIGH-CHI-20240715-73", city="chicago",
+        signal=Signal.BUY_YES, ev=ev, p_model=0.80,
+        market_yes_ask=40, market_no_ask=60,
+    )
+    sizing = SizingResult(
+        bet_cents=200, kelly_fraction=0.20, kelly_bet_cents=200,
+        live_bankroll=50_000, cap_reason=None,
+    )
+    # no_bid = 34 → YES ask = 100 - 34 = 66; signal_price = 40 → divergence = 26
+    extreme_ob = Orderbook(
+        ticker="KXHIGH-CHI-20240715-73",
+        yes_levels=[(38, 5)],
+        no_levels=[(34, 5)],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="src.execution.paper_trader"):
+        result = pt.execute(signal, sizing, extreme_ob)
+
+    assert result is not None  # trade still executed
+    assert any("diverges" in record.message for record in caplog.records)

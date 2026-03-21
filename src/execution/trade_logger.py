@@ -302,6 +302,67 @@ class TradeLogger:
             row = conn.execute(sql, params).fetchone()
         return float(row[0]) if row else 0.0
 
+    def get_daily_win_loss_counts(
+        self, mode: Optional[str] = None
+    ) -> tuple[int, int]:
+        """
+        Return (win_count, loss_count) for trades settled today (UTC).
+
+        Used by the daily summary Telegram alert to show realistic stats.
+        """
+        today = datetime.now(timezone.utc).date().isoformat()
+        sql = """
+            SELECT o.won, COUNT(*) as n
+            FROM trade_outcomes o
+            JOIN trades t ON t.id = o.trade_id
+            WHERE o.settled_at LIKE ?
+        """
+        params: list = [f"{today}%"]
+        if mode:
+            sql += " AND t.mode = ?"
+            params.append(mode)
+        sql += " GROUP BY o.won"
+        with self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+
+        wins = losses = 0
+        for row in rows:
+            if row[0] == 1:   # won = 1
+                wins = row[1]
+            else:             # won = 0
+                losses = row[1]
+        return wins, losses
+
+    def get_consecutive_losses(self, mode: Optional[str] = None) -> int:
+        """
+        Count the current consecutive-loss streak from the most recent outcomes.
+
+        Walks backwards through settled outcomes until a win is found.
+        Returns 0 if the most recent outcome was a win or no outcomes exist.
+        """
+        sql = """
+            SELECT o.won
+            FROM trade_outcomes o
+            JOIN trades t ON t.id = o.trade_id
+            WHERE 1=1
+        """
+        params: list = []
+        if mode:
+            sql += " AND t.mode = ?"
+            params.append(mode)
+        sql += " ORDER BY o.settled_at DESC LIMIT 10"
+
+        with self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+
+        consecutive = 0
+        for row in rows:
+            if row[0] == 0:   # won = 0 → loss
+                consecutive += 1
+            else:
+                break         # win resets the streak
+        return consecutive
+
     def get_trade(self, trade_id: int) -> Optional[TradeRecord]:
         with self._conn() as conn:
             row = conn.execute(
