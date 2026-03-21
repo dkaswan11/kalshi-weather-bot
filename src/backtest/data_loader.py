@@ -392,7 +392,15 @@ class DataLoader:
                 )
                 continue
 
-            markets = self._fetch_settled_markets(series, start_date, end_date)
+            try:
+                markets = self._fetch_settled_markets(series, start_date, end_date)
+            except Exception as exc:
+                logger.warning(
+                    "load_settled_markets[%s]: fetch failed (%s). "
+                    "Skipping this series — others continue.",
+                    series, exc,
+                )
+                continue
             self._write_market_csv(cache_path, markets)
             all_markets.extend(markets)
 

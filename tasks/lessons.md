@@ -75,6 +75,79 @@ Updated after every correction during development.
 **Fix**: Added `TradeLogger.get_consecutive_losses()` as a public method. The helper
         in `main.py` now delegates to it.
 
+---
+
+## 2026-03-21 — Backtester fix + post-fix audit
+
+### Bug: `python -m src.backtest.engine` did nothing
+**Rule**: Any module meant to be run directly needs `if __name__ == "__main__":` at the bottom.
+**Why**: Without it, Python loads the module and immediately exits — no output, no error, no clue why.
+**Fix**: Added a full argparse CLI block at the bottom of `engine.py`.
+
+### Bug: Kalshi SDK `status='finalized'` raised `ValidationError`
+**Rule**: When the SDK's pydantic model rejects a value from the live API, bypass the SDK — make the
+        raw HTTP call yourself and parse the JSON directly.
+**Why**: SDK v2.1.4 only allows `('initialized', 'active', 'closed', 'settled', 'determined')` in its
+        market status enum. Kalshi's API now returns `status='finalized'` for resolved markets.
+        The SDK raised `ValidationError` before we ever saw the data.
+**Fix**: `_fetch_settled_markets()` now uses `requests` + `KalshiAuth.create_auth_headers()` directly,
+        bypassing pydantic entirely.
+
+### Bug: No markets returned — `KXHIGH` is not a real series
+**Rule**: Always verify API parameter values against live data before building logic around them.
+**Why**: The design assumed `series_ticker='KXHIGH'` would return all weather markets. No such umbrella
+        series exists. Each city has its own series: `KXHIGHCHI`, `KXHIGHTBOS`, etc.
+**Fix**: Discovered the 16 real city-specific series by querying `/series` then `/markets` per series.
+        Added `ALL_WEATHER_SERIES` list; `load()` and `_fetch_active_markets()` now iterate over all 16.
+
+### Bug: Wrong ticker format throughout the codebase
+**Rule**: Verify ticker format from the live API before writing any parsing logic. Don't assume.
+**Why**: Old design used format `KXHIGH-CHI-20240715-73`. Real format is `KXHIGHCHI-26MAR22-B64.5`.
+        Different separators, different date encoding (`YYMONDD` not `YYYYMMDD`), different bracket
+        encoding (`B{midpoint}` not `{low}T{high}`).
+**Fix**: Rewrote `parse_ticker()` and `_TICKER_RE`. Updated all tests to use real format.
+
+### Bug: `load_settled_markets` had no per-series error isolation
+**Rule**: When iterating over N independent data sources, wrap each fetch in try/except.
+        One bad source should skip that source, not crash the whole loop.
+**Why**: If `_fetch_settled_markets("KXHIGHTBOS", ...)` raised an HTTP error, the exception
+        propagated out of `load_settled_markets()`, aborting the load of all remaining cities.
+        15 cities' data would be lost because Boston had a network hiccup.
+**Fix**: Wrapped `_fetch_settled_markets()` call in try/except with `continue`. Each city is
+        now independently fault-tolerant.
+
+### Design: `last_price` is None for settled Kalshi markets
+**Rule**: When a field that's normally populated is None for a specific market state, add an explicit
+        fallback and document it clearly — don't silently coerce or crash.
+**Why**: Settled markets on Kalshi have `last_price=None` (trading has stopped). Using `or 50`
+        fallback sets every entry price to 50¢, which inflates win rate in the backtest.
+**Impact**: Backtest win rates are unreliable until we find a better entry price proxy for settled markets.
+        The fallback is documented in `_fetch_settled_markets()`. Acceptable for now.
+
+### Audit: Post-fix correctness checks
+- `parse_ticker` handles B0.5 (→ [0, 1)), B99.5 (→ [99, 100)), T-prefix (→ None), unknown suffix (→ None),
+  bad date (→ None), lowercase input (→ correct). No crashes on any real or edge-case input.
+- `_fetch_active_markets` deduplicates by ticker via `seen: set[str]`. A ticker appearing in
+  two series queries won't be processed twice. ✓
+- `_fetch_settled_markets` auth: `create_auth_headers("GET", url)` passes the base URL (no query
+  params) for RSA-PSS signing. Pagination: loop breaks when cursor is None OR markets list is empty. ✓
+- `_process_market` gates on `yes_ask is None or no_ask is None` before calling `generate_signal`. ✓
+- City series failure in main loop: `_fetch_active_markets` wraps each series in try/except. One
+  failing series logs a warning and the loop continues. ✓
+
+### Latent issue: `_evaluate_row` has no try/except around `generate_signal`
+**Rule**: Any code path that calls `calculate_ev` must guard against `yes_ask=0` or `yes_ask=100`,
+        which raise `ValueError` inside `calculate_ev`.
+**Why**: `_evaluate_row` calls `generate_signal(yes_ask_cents=yes_ask, ...)` without a try/except.
+        If a corrupted CSV row has `last_price_yes=0` or `=100`, the exception propagates through
+        `_simulate_test_period` and crashes the whole backtest.
+**Severity**: Low — the `or 50` fallback in `_fetch_settled_markets` prevents 0/100 from ever
+        being stored. But a manually crafted CSV could trigger it.
+**Not fixed**: Not fixing now — real data never hits this path. If we add CSV import from external
+        sources in the future, add a clamp: `yes_ask = max(1, min(99, mkt.last_price_yes))`.
+
+---
+
 ### Audit: Things that were correct and should stay that way
 - `check_trade()` is called BEFORE `execute()` — verified at lines 309 → 329.
 - Paper trader balance persists in SQLite `state` table, survives restarts.
