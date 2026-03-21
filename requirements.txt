@@ -1,0 +1,28 @@
+# Kalshi trading SDK
+kalshi-python-client>=1.0.0
+
+# Environment + config
+python-dotenv>=1.0.0
+
+# HTTP / networking
+requests>=2.31.0
+httpx>=0.26.0
+
+# Data processing
+pandas>=2.1.0
+numpy>=1.26.0
+scipy>=1.11.0
+
+# Weather data
+herbie-data>=2024.3.0
+
+# Telegram monitoring
+python-telegram-bot>=20.7
+
+# Logging
+loguru>=0.7.0
+
+# Testing
+pytest>=7.4.0
+pytest-asyncio>=0.23.0
+pytest-mock>=3.12.0
