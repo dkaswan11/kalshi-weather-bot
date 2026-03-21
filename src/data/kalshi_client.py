@@ -43,7 +43,7 @@ class MarketInfo:
     series_ticker: str
     title: str
     subtitle: str
-    status: str          # 'active' | 'closed' | 'settled' | ...
+    status: str          # 'open' | 'closed' | 'settled' | 'unopened'
     yes_bid: Optional[int]   # cents (0-99)
     yes_ask: Optional[int]
     no_bid: Optional[int]
@@ -144,13 +144,15 @@ class KalshiClient:
     def get_markets(
         self,
         series_ticker: Optional[str] = None,
-        status: str = "active",
+        status: str = "open",
         limit: int = 100,
     ) -> list[MarketInfo]:
         """
-        Fetch active markets, optionally filtered by series_ticker.
+        Fetch markets, optionally filtered by series_ticker and status.
 
-        series_ticker: e.g. "KXTEMP" narrows results to temperature markets.
+        status: Kalshi API values are 'open', 'closed', 'settled', 'unopened'.
+                Use 'open' to get markets currently tradeable. Defaults to 'open'.
+        series_ticker: e.g. "KXHIGH" narrows results to weather high-temp markets.
         Returns an empty list if no markets match — never raises on empty result.
 
         Pagination: Kalshi returns a cursor for next-page fetching. We follow

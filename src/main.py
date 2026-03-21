@@ -410,7 +410,7 @@ class TradingBot:
         try:
             return self._client.get_markets(
                 series_ticker=_KXHIGH_SERIES,
-                status="active",
+                status="open",
             )
         except Exception as exc:
             logger.error("_fetch_active_markets: failed — %s", exc)
