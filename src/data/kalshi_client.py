@@ -230,3 +230,70 @@ class KalshiClient:
         balance = int(response.balance or 0)
         logger.info("get_balance: %d cents ($%.2f)", balance, balance / 100)
         return balance
+
+    def create_order(
+        self,
+        ticker: str,
+        side: str,
+        price_cents: int,
+        quantity: int,
+    ) -> str:
+        """
+        Place a limit maker order and return the Kalshi order ID.
+
+        Args:
+            ticker:      Market ticker (e.g. 'KXHIGH-CHI-20240715-73').
+            side:        'YES' or 'NO'.
+            price_cents: Limit price in cents (1–99).
+            quantity:    Number of contracts.
+
+        Returns:
+            order_id: Kalshi's UUID string for the order.
+
+        Raises:
+            ValueError:   if side is not 'YES' or 'NO'.
+            RuntimeError: if the API response has no order_id.
+            kalshi_python.ApiException: propagated from the SDK on 4xx errors.
+
+        Why limit orders only?
+            Maker limit orders are charged 7% fee on winnings only.
+            Market/taker orders are charged 7% on the full notional. Never
+            submit a market order — we pass type='limit' and action='buy'
+            unconditionally.
+        """
+        if side not in ("YES", "NO"):
+            raise ValueError(f"create_order: invalid side {side!r}. Must be 'YES' or 'NO'.")
+
+        # Kalshi SDK uses yes_price for YES contracts and no_price for NO contracts.
+        # We always place a limit buy (action='buy', type='limit').
+        import kalshi_python
+        if side == "YES":
+            request = kalshi_python.CreateOrderRequest(
+                ticker=ticker,
+                action="buy",
+                type="limit",
+                count=quantity,
+                yes_price=price_cents,
+            )
+        else:
+            request = kalshi_python.CreateOrderRequest(
+                ticker=ticker,
+                action="buy",
+                type="limit",
+                count=quantity,
+                no_price=price_cents,
+            )
+
+        response = _retry(self._portfolio.create_order, request)
+        order = response.order
+        if not order or not order.order_id:
+            raise RuntimeError(
+                f"create_order: API returned no order_id for {ticker} {side} "
+                f"{quantity}×{price_cents}¢."
+            )
+
+        logger.info(
+            "create_order: placed %s %s %d×%d¢ → order_id=%s",
+            ticker, side, quantity, price_cents, order.order_id,
+        )
+        return order.order_id
