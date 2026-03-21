@@ -1,8 +1,11 @@
 # Kalshi trading SDK
-kalshi-python-client>=1.0.0
+kalshi-python>=2.1.4
 
 # Environment + config
 python-dotenv>=1.0.0
+
+# Cryptography (required by kalshi-python for RSA-PSS signing)
+cryptography>=42.0.0
 
 # HTTP / networking
 requests>=2.31.0
@@ -18,6 +21,9 @@ herbie-data>=2024.3.0
 
 # Telegram monitoring
 python-telegram-bot>=20.7
+
+# Timezone handling
+pytz>=2024.1
 
 # Logging
 loguru>=0.7.0

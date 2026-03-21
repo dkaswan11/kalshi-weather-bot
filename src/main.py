@@ -1,16 +1,588 @@
 """
 Entry point — python -m src.main --mode paper|live
 
-The --mode flag is a second gate on top of TRADING_MODE in .env.
-Both must say "live" before any real orders are placed.
+TRADING LOOP
+------------
+Each cycle (default 5 minutes, configurable via CYCLE_INTERVAL_SECONDS):
+
+  1. Fetch all active KXHIGH markets from Kalshi.
+  2. Batch-fetch METAR observations for every city in those markets.
+  3. For each market:
+       a. Parse ticker → city, date, bracket (low_f, high_f).
+       b. Fetch ensemble forecast (GFS + ECMWF) for that city/date.
+       c. Compute bracket probability from ensemble members.
+       d. Generate trade signal (BUY_YES / BUY_NO / HOLD).
+       e. Check risk manager — skip if any limit is breached.
+       f. Size position using current balance (paper or live).
+       g. Execute via PaperTrader or LiveTrader.
+       h. Log result and send Telegram alert.
+  4. Sleep until next cycle.
+
+DAILY SUMMARY
+-------------
+At 11:59 PM ET the bot fires a daily P&L summary to Telegram once per day.
+It tracks the last date a summary was sent and skips if already done today.
+
+GRACEFUL SHUTDOWN
+-----------------
+SIGINT (Ctrl+C) and SIGTERM are intercepted. On shutdown:
+  - Set stop flag so the main loop exits after the current sleep.
+  - In live mode: attempt to cancel open orders via the Kalshi API.
+  - Send a Telegram alert with the reason for shutdown.
+
+DOUBLE-GATE GUARD
+-----------------
+The --mode live flag is Gate 2. Gate 1 is TRADING_MODE=live in .env.
+If either gate is missing, LiveTrader construction raises ExecutionGateError
+and the bot exits before the first cycle.
 """
 
+from __future__ import annotations
+
 import argparse
+import logging
+import signal
 import sys
-from loguru import logger
+import time
+from datetime import date, datetime, timezone, timedelta
+from typing import Optional
+
+import pytz
 
 from src.config import settings
+from src.backtest.data_loader import parse_ticker, CITY_CODE_MAP, ALL_WEATHER_SERIES
+from src.data.kalshi_client import KalshiClient, MarketInfo, Orderbook
+from src.data.weather_ensemble import fetch_ensemble, EnsembleForecast
+from src.data.metar_observer import fetch_multiple_metars, MetarObservation
+from src.execution.paper_trader import PaperTrader, FillResult
+from src.execution.live_trader import LiveTrader, ExecutionGateError
+from src.execution.trade_logger import TradeLogger
+from src.monitoring.telegram_alerts import (
+    send_trade_alert, send_daily_summary, send_error_alert,
+)
+from src.strategy.position_sizer import compute_bet_size
+from src.strategy.probability import bracket_probability
+from src.strategy.risk_manager import (
+    check_trade, Portfolio, Position, TradeRequest, RiskDecision, CITY_COORDS,
+)
+from src.strategy.signals import generate_signal, Signal
 
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# City → ICAO station mapping (for METAR fetching)
+# ---------------------------------------------------------------------------
+
+CITY_TO_ICAO: dict[str, str] = {
+    "chicago":       "KORD",
+    "new_york":      "KJFK",
+    "los_angeles":   "KLAX",
+    "miami":         "KMIA",
+    "phoenix":       "KPHX",
+    "denver":        "KDEN",
+    "seattle":       "KSEA",
+    "boston":        "KBOS",
+    "atlanta":       "KATL",
+    "dallas":        "KDFW",
+    "houston":       "KIAH",
+    "minneapolis":   "KMSP",
+    "detroit":       "KDTW",
+    "philadelphia":  "KPHL",
+    "san_francisco": "KSFO",
+    "las_vegas":     "KLAS",
+    "portland":      "KPDX",
+    "charlotte":     "KCLT",
+    "nashville":     "KBNA",
+    "kansas_city":   "KMCI",
+    "salt_lake_city":"KSLC",
+    "new_orleans":   "KMSY",
+    "cincinnati":    "KCVG",
+    "indianapolis":  "KIND",
+    "st_louis":      "KSTL",
+    "memphis":       "KMEM",
+    "tampa":         "KTPA",
+    "san_antonio":   "KSAT",
+    "san_diego":     "KSAN",
+    "sacramento":    "KSMF",
+}
+
+_ET = pytz.timezone("America/New_York")
+
+
+# ---------------------------------------------------------------------------
+# TradingBot — encapsulates state and per-cycle logic
+# ---------------------------------------------------------------------------
+
+class TradingBot:
+    """
+    Runs the continuous trading loop.
+
+    Designed for dependency injection: pass in pre-built client/trader objects
+    during tests instead of building real ones that hit live APIs.
+    """
+
+    def __init__(
+        self,
+        mode: str,
+        kalshi_client: KalshiClient,
+        trader,          # PaperTrader | LiveTrader
+        trade_logger: TradeLogger,
+    ) -> None:
+        self.mode = mode
+        self._client = kalshi_client
+        self._trader = trader
+        self._logger = trade_logger
+
+        self._stop = False          # set True by signal handler
+        self._halt = False          # set True by drawdown kill switch
+        self._last_summary_date: Optional[date] = None
+
+    # ------------------------------------------------------------------
+    # Public: start the loop
+    # ------------------------------------------------------------------
+
+    def run(self) -> None:
+        """
+        Run the trading loop until stopped.
+
+        Returns when self._stop is True (SIGINT/SIGTERM received).
+        """
+        logger.info("TradingBot: loop started (mode=%s, interval=%ds)",
+                    self.mode.upper(), settings.CYCLE_INTERVAL_SECONDS)
+
+        while not self._stop:
+            if self._halt:
+                logger.critical(
+                    "TradingBot: PERMANENT HALT active — no further cycles."
+                )
+                break
+
+            try:
+                self._run_cycle()
+            except Exception as exc:
+                logger.error("TradingBot: cycle error — %s", exc, exc_info=True)
+                send_error_alert(f"Cycle error: {exc}")
+
+            self._maybe_send_daily_summary()
+
+            # Sleep in small increments so Ctrl+C is responsive.
+            self._interruptible_sleep(settings.CYCLE_INTERVAL_SECONDS)
+
+        logger.info("TradingBot: loop exited cleanly.")
+
+    def stop(self, reason: str = "shutdown requested") -> None:
+        """Request a clean stop after the current cycle."""
+        logger.info("TradingBot: stop requested — %s", reason)
+        self._stop = True
+
+    # ------------------------------------------------------------------
+    # Cycle
+    # ------------------------------------------------------------------
+
+    def _run_cycle(self) -> None:
+        """One full scan: fetch markets → process each one."""
+        logger.info("TradingBot: starting cycle")
+
+        markets = self._fetch_active_markets()
+        if not markets:
+            logger.info("TradingBot: no active KXHIGH markets found, skipping.")
+            return
+
+        # Batch-fetch METARs for all unique cities in this cycle.
+        metars = self._fetch_metars_for_markets(markets)
+        logger.info("TradingBot: fetched %d METARs", len(metars))
+
+        processed = skipped = errors = 0
+        for market in markets:
+            # A previous market may have triggered the drawdown kill switch.
+            # Stop processing remaining markets in this cycle immediately.
+            if self._halt:
+                logger.critical(
+                    "TradingBot: HALT triggered mid-cycle — skipping remaining markets."
+                )
+                break
+
+            try:
+                acted = self._process_market(market, metars)
+                if acted:
+                    processed += 1
+                else:
+                    skipped += 1
+            except Exception as exc:
+                logger.warning(
+                    "TradingBot: error processing %s — %s", market.ticker, exc,
+                    exc_info=True,
+                )
+                errors += 1
+
+        logger.info(
+            "TradingBot: cycle done — %d executed, %d skipped/HOLD, %d errors",
+            processed, skipped, errors,
+        )
+
+    def _process_market(
+        self,
+        market: MarketInfo,
+        metars: dict[str, MetarObservation],
+    ) -> bool:
+        """
+        Run the full pipeline for one market.
+
+        Returns True if a trade was executed, False for HOLD/skipped/rejected.
+        """
+        parsed = parse_ticker(market.ticker)
+        if parsed is None:
+            logger.debug("_process_market: can't parse %s, skipping", market.ticker)
+            return False
+
+        city      = parsed["city"]
+        target_dt = parsed["date"]       # 'YYYY-MM-DD'
+        low_f     = parsed["bracket_low"]
+        high_f    = parsed["bracket_high"]
+
+        # YES ask / NO ask — skip if either is missing (illiquid market).
+        yes_ask = market.yes_ask
+        no_ask  = market.no_ask
+        if yes_ask is None or no_ask is None:
+            logger.debug("_process_market: %s has no ask prices, skipping", market.ticker)
+            return False
+
+        # METAR observation (informational — log current temp, don't gate on it).
+        icao = CITY_TO_ICAO.get(city)
+        if icao and icao in metars:
+            obs = metars[icao]
+            logger.info(
+                "%s: current METAR %.1f°F (%s) — bracket [%.0f, %.0f)",
+                market.ticker, obs.temp_f, icao, low_f, high_f,
+            )
+
+        # Ensemble forecast → bracket probability.
+        coords = CITY_COORDS.get(city)
+        if coords is None:
+            logger.warning("_process_market: no coords for city %r, skipping", city)
+            return False
+
+        try:
+            forecast = fetch_ensemble(coords[0], coords[1])
+        except Exception as exc:
+            logger.warning("_process_market: ensemble fetch failed for %s — %s",
+                           market.ticker, exc)
+            return False
+
+        if forecast.members_df.empty:
+            logger.warning("_process_market: empty ensemble for %s", market.ticker)
+            return False
+
+        bp = bracket_probability(forecast.members_df, low_f, high_f,
+                                 target_date=target_dt)
+        p_model = bp.p
+
+        # Signal generation.
+        trade_signal = generate_signal(
+            ticker=market.ticker,
+            city=city,
+            p_model=p_model,
+            yes_ask_cents=yes_ask,
+            no_ask_cents=no_ask,
+        )
+
+        if trade_signal.signal == Signal.HOLD:
+            logger.debug("%s: HOLD (p_model=%.3f)", market.ticker, p_model)
+            return False
+
+        # Risk check.
+        portfolio = self._build_portfolio()
+        cost_per_contract = trade_signal.ev.cost_cents  # type: ignore[union-attr]
+
+        # Estimate quantity for risk check: bet_cents / price (will be refined).
+        bankroll = self._current_bankroll()
+        sizing = compute_bet_size(
+            p_win=p_model,
+            b=trade_signal.ev.net_win_cents / cost_per_contract,  # type: ignore[union-attr]
+            live_bankroll_cents=bankroll,
+        )
+
+        if sizing.bet_cents <= 0:
+            logger.debug("%s: zero sizing, skipping", market.ticker)
+            return False
+
+        risk_req = TradeRequest(
+            ticker=market.ticker,
+            city=city,
+            side=trade_signal.ev.side,  # type: ignore[union-attr]
+            cost_cents=sizing.bet_cents,
+        )
+        decision = check_trade(risk_req, portfolio)
+
+        if not decision.approved:
+            logger.info("%s: REJECTED by risk — %s", market.ticker, decision.reason)
+            if decision.is_halt:
+                self._halt = True
+                send_error_alert(f"PERMANENT HALT: {decision.reason}")
+            elif decision.is_pause:
+                send_error_alert(f"Trading paused: {decision.reason}")
+            return False
+
+        # Execute.
+        try:
+            orderbook: Optional[Orderbook] = None
+            try:
+                orderbook = self._client.get_orderbook(market.ticker)
+            except Exception as exc:
+                logger.warning("%s: orderbook fetch failed (%s), using signal price",
+                               market.ticker, exc)
+
+            fill = self._trader.execute(trade_signal, sizing, orderbook)
+        except Exception as exc:
+            logger.error("%s: execution failed — %s", market.ticker, exc)
+            send_error_alert(f"Execution failed for {market.ticker}: {exc}")
+            return False
+
+        # Telegram alert.
+        balance_after = fill.balance_after_cents  # None in live mode
+        send_trade_alert(
+            mode=fill.mode,
+            ticker=fill.ticker,
+            city=fill.city,
+            side=fill.side,
+            fill_price_cents=fill.fill_price_cents,
+            quantity=fill.quantity,
+            total_cost_cents=fill.total_cost_cents,
+            edge=fill.edge,
+            p_model=fill.p_model,
+            balance_after_cents=balance_after,
+            order_id=fill.order_id,
+        )
+
+        logger.info(
+            "TradingBot: EXECUTED %s %s %d×%d¢ (trade_id=%d)",
+            fill.ticker, fill.side, fill.quantity, fill.fill_price_cents, fill.trade_id,
+        )
+        return True
+
+    # ------------------------------------------------------------------
+    # Portfolio snapshot
+    # ------------------------------------------------------------------
+
+    def _build_portfolio(self) -> Portfolio:
+        """
+        Build a Portfolio snapshot from the trade log + live balance.
+
+        Open positions come from the DB (trades with no outcome yet).
+        Daily P&L comes from settled outcomes today.
+        Consecutive losses are inferred from the last N outcomes.
+        """
+        bankroll = self._current_bankroll()
+        open_trades = self._logger.get_open_trades(mode=self.mode)
+        daily_pnl = self._logger.get_daily_pnl_cents(mode=self.mode)
+
+        positions = [
+            Position(
+                ticker=t.ticker,
+                city=t.city,
+                cost_cents=t.total_cost_cents,
+            )
+            for t in open_trades
+        ]
+
+        # Consecutive losses: count recent outcomes from the DB.
+        consecutive = _count_consecutive_losses(self._logger, mode=self.mode)
+
+        return Portfolio(
+            live_balance_cents=bankroll,
+            open_positions=positions,
+            daily_pnl_cents=int(daily_pnl),
+            consecutive_losses=consecutive,
+        )
+
+    def _current_bankroll(self) -> int:
+        """
+        Return the current bankroll in cents.
+
+        Paper mode: use the simulated balance tracked in SQLite.
+        Live mode:  fetch the real Kalshi balance (fresh API call).
+        """
+        if self.mode == "paper" and isinstance(self._trader, PaperTrader):
+            return self._trader.balance_cents
+        # Live mode — always fetch fresh balance.
+        return self._client.get_balance()
+
+    # ------------------------------------------------------------------
+    # Data fetching helpers
+    # ------------------------------------------------------------------
+
+    def _fetch_active_markets(self) -> list[MarketInfo]:
+        """
+        Fetch all open bracket markets across every city-specific series.
+
+        Kalshi weather markets live in city-specific series (KXHIGHCHI, KXHIGHTBOS,
+        etc.) — there is no single "KXHIGH" umbrella series. We fetch each city's
+        series independently and merge the results.
+
+        Only bracket (B-prefix) markets are kept; threshold (T-prefix) markets
+        are skipped because parse_ticker() returns None for them.
+        """
+        seen: set[str] = set()
+        all_markets: list[MarketInfo] = []
+        for series in ALL_WEATHER_SERIES:
+            try:
+                markets = self._client.get_markets(series_ticker=series, status="open")
+                for m in markets:
+                    # Skip unparseable tickers (threshold markets, unknown cities, etc.)
+                    if parse_ticker(m.ticker) is None:
+                        continue
+                    # Deduplicate — same ticker should never appear in two series,
+                    # but guard against mock/API quirks returning duplicates.
+                    if m.ticker not in seen:
+                        seen.add(m.ticker)
+                        all_markets.append(m)
+            except Exception as exc:
+                logger.warning("_fetch_active_markets: failed for %s — %s", series, exc)
+
+        if not all_markets:
+            send_error_alert("Failed to fetch any active weather markets across all series.")
+        return all_markets
+
+    def _fetch_metars_for_markets(
+        self,
+        markets: list[MarketInfo],
+    ) -> dict[str, MetarObservation]:
+        """
+        Batch-fetch the latest METAR for every unique city in `markets`.
+
+        Returns a dict keyed by ICAO station ID.
+        Silently skips cities with no known ICAO code.
+        """
+        # Collect unique ICAO codes for all cities in this cycle's markets.
+        icao_codes: set[str] = set()
+        for market in markets:
+            parsed = parse_ticker(market.ticker)
+            if parsed:
+                city = parsed["city"]
+                icao = CITY_TO_ICAO.get(city)
+                if icao:
+                    icao_codes.add(icao)
+
+        if not icao_codes:
+            return {}
+
+        try:
+            return fetch_multiple_metars(list(icao_codes))
+        except Exception as exc:
+            logger.warning("_fetch_metars_for_markets: batch METAR failed — %s", exc)
+            return {}
+
+    # ------------------------------------------------------------------
+    # Daily summary
+    # ------------------------------------------------------------------
+
+    def _maybe_send_daily_summary(self) -> None:
+        """
+        Send the daily P&L summary if it's 23:59 ET or later and we haven't
+        sent one today yet.
+
+        Why 23:59? Kalshi weather markets typically settle by late evening ET.
+        Sending at 23:59 captures most of the day's settled outcomes.
+        """
+        now_et = datetime.now(_ET)
+        today = now_et.date()
+
+        if self._last_summary_date == today:
+            return  # already sent today
+
+        if now_et.hour == 23 and now_et.minute >= 59:
+            daily_pnl = self._logger.get_daily_pnl_cents(mode=self.mode)
+            open_trades = self._logger.get_open_trades(mode=self.mode)
+            win_count, loss_count = self._logger.get_daily_win_loss_counts(
+                mode=self.mode
+            )
+            send_daily_summary(
+                date=today.isoformat(),
+                pnl_cents=daily_pnl,
+                win_count=win_count,
+                loss_count=loss_count,
+                open_positions=len(open_trades),
+            )
+            self._last_summary_date = today
+            logger.info("TradingBot: daily summary sent for %s", today)
+
+    # ------------------------------------------------------------------
+    # Sleep helpers
+    # ------------------------------------------------------------------
+
+    def _interruptible_sleep(self, seconds: int) -> None:
+        """
+        Sleep for `seconds` in 1-second increments.
+
+        Wakes early if self._stop is set (e.g. by signal handler).
+        """
+        for _ in range(seconds):
+            if self._stop:
+                break
+            time.sleep(1)
+
+
+# ---------------------------------------------------------------------------
+# Portfolio helpers
+# ---------------------------------------------------------------------------
+
+def _count_consecutive_losses(trade_logger: TradeLogger, mode: str) -> int:
+    """Delegate to TradeLogger.get_consecutive_losses() — public API only."""
+    try:
+        return trade_logger.get_consecutive_losses(mode=mode)
+    except Exception as exc:
+        logger.warning("_count_consecutive_losses: DB error — %s", exc)
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# Graceful shutdown handler
+# ---------------------------------------------------------------------------
+
+def _make_shutdown_handler(bot: TradingBot, client: KalshiClient, mode: str):
+    """
+    Return a signal handler that stops the bot cleanly.
+
+    In live mode: attempt to cancel all open Kalshi orders before exiting.
+    Always: send a Telegram shutdown alert.
+    """
+    def handler(signum, frame):
+        sig_name = signal.Signals(signum).name
+        logger.warning("TradingBot: received %s — initiating graceful shutdown", sig_name)
+        bot.stop(reason=f"signal {sig_name}")
+
+        if mode == "live":
+            _cancel_open_orders(client)
+
+        send_error_alert(f"Bot shutting down ({sig_name}). Check open positions.")
+
+    return handler
+
+
+def _cancel_open_orders(client: KalshiClient) -> None:
+    """
+    Attempt to cancel all open limit orders via the Kalshi API.
+
+    This is best-effort — if the API call fails, we log and continue.
+    The bot is shutting down anyway; we don't want cancellation errors
+    to block the exit.
+    """
+    try:
+        # Kalshi API: DELETE /portfolio/orders cancels all resting orders.
+        # The SDK exposes this as cancel_all_orders or similar.
+        # We use the underlying PortfolioApi if available.
+        logger.info("_cancel_open_orders: attempting to cancel all open orders")
+        client._portfolio.cancel_all_orders()  # type: ignore[attr-defined]
+        logger.info("_cancel_open_orders: all open orders cancelled")
+    except AttributeError:
+        logger.warning("_cancel_open_orders: cancel_all_orders not available in SDK version")
+    except Exception as exc:
+        logger.error("_cancel_open_orders: failed — %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Kalshi Weather Bot")
@@ -24,9 +596,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    # Configure logging — loguru → stdlib bridge so all modules use the same sink.
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-8s %(name)s — %(message)s",
+    )
+
     args = parse_args()
 
-    # Double-gate: both .env and --mode flag must agree on live trading
+    # Gate consistency check (before touching any APIs).
     if args.mode == "live" and not settings.IS_LIVE:
         logger.error(
             "Flag says --mode live but TRADING_MODE in .env is 'paper'. "
@@ -42,20 +620,58 @@ def main() -> None:
 
     effective_mode = args.mode
 
-    # Validate config — raises EnvironmentError with a clear message if broken
     try:
         settings.validate()
     except EnvironmentError as exc:
-        logger.error(f"Configuration error: {exc}")
+        logger.error("Configuration error: %s", exc)
         sys.exit(1)
 
-    logger.info(f"Kalshi Weather Bot starting — mode={effective_mode.upper()}")
-    logger.info(f"Bankroll: ${settings.STARTING_BANKROLL_CENTS / 100:.2f}")
-    logger.info(f"Max single bet: ${settings.MAX_SINGLE_BET_CENTS / 100:.2f}")
-    logger.info(f"Telegram alerts: {'enabled' if settings.TELEGRAM_ENABLED else 'disabled'}")
+    logger.info("Kalshi Weather Bot starting — mode=%s", effective_mode.upper())
+    logger.info("Bankroll: $%.2f | Max bet: $%.2f | Cycle: %ds",
+                settings.STARTING_BANKROLL_CENTS / 100,
+                settings.MAX_SINGLE_BET_CENTS / 100,
+                settings.CYCLE_INTERVAL_SECONDS)
+    logger.info("Telegram alerts: %s", "enabled" if settings.TELEGRAM_ENABLED else "disabled")
 
-    # TODO: wire up data pipeline, strategy, execution loop
-    logger.info("Bot initialized. No trading loop implemented yet — scaffold only.")
+    # Build shared components.
+    client = KalshiClient()
+    trade_logger = TradeLogger()
+
+    # Build trader — LiveTrader raises ExecutionGateError if gates are closed.
+    try:
+        if effective_mode == "live":
+            trader = LiveTrader(
+                kalshi_client=client,
+                confirmed_live=True,
+                logger_instance=trade_logger,
+            )
+        else:
+            trader = PaperTrader(logger_instance=trade_logger)
+    except ExecutionGateError as exc:
+        logger.error("Execution gate error: %s", exc)
+        sys.exit(1)
+
+    # Build and wire the bot.
+    bot = TradingBot(
+        mode=effective_mode,
+        kalshi_client=client,
+        trader=trader,
+        trade_logger=trade_logger,
+    )
+
+    # Register signal handlers for graceful shutdown.
+    shutdown = _make_shutdown_handler(bot, client, effective_mode)
+    signal.signal(signal.SIGINT,  shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+
+    send_error_alert(
+        f"Kalshi Weather Bot started ({effective_mode.upper()}). "
+        f"Cycle interval: {settings.CYCLE_INTERVAL_SECONDS}s."
+    )
+
+    bot.run()
+
+    logger.info("Kalshi Weather Bot stopped.")
 
 
 if __name__ == "__main__":

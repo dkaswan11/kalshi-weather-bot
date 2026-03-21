@@ -1,0 +1,806 @@
+"""
+Integration tests — one full trading cycle end to end.
+
+Philosophy:
+  These tests exercise the complete path from market fetch → ensemble →
+  signal → risk check → execute → alert. Every external API call is mocked;
+  the SQLite database uses a real tmp_path file (not an in-memory mock) to
+  verify that balance and trade records actually persist correctly.
+
+What is NOT tested here:
+  - Real network calls (all HTTP is mocked).
+  - Telegram delivery (send functions are patched to no-ops).
+  - The sleep loop (we call _run_cycle() directly, not run()).
+
+What IS tested:
+  - A market with a strong edge → trade executed and logged.
+  - A market with no edge → HOLD, no trade executed.
+  - Risk manager blocking a trade → no execution.
+  - METAR fetch failure → cycle continues (non-fatal).
+  - Ensemble fetch failure → market skipped (non-fatal).
+  - Multiple markets in one cycle → each processed independently.
+  - Daily summary trigger fires at 23:59 ET.
+  - Graceful shutdown sets bot._stop.
+"""
+
+import pandas as pd
+import pytest
+from datetime import date, datetime, timezone
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from src.config import settings
+from src.data.kalshi_client import KalshiClient, MarketInfo, Orderbook
+from src.data.metar_observer import MetarObservation
+from src.data.weather_ensemble import EnsembleForecast
+from src.execution.paper_trader import PaperTrader
+from src.execution.trade_logger import TradeLogger
+from src.main import TradingBot, _count_consecutive_losses
+from src.strategy.probability import BracketProbability
+
+
+# ---------------------------------------------------------------------------
+# Synthetic data builders
+# ---------------------------------------------------------------------------
+
+def _market(
+    ticker: str = "KXHIGHCHI-26JUL15-B72.5",   # real Kalshi format: city=chicago, date=2026-07-15, bracket [72,73)
+    yes_ask: int = 35,   # 35¢ → market says 35% chance YES wins
+    no_ask: int = 65,    # 65¢ → market says 65% chance NO wins
+    status: str = "active",
+) -> MarketInfo:
+    """Build a fake MarketInfo."""
+    return MarketInfo(
+        ticker=ticker,
+        event_ticker="KXHIGHCHI-26JUL15",
+        series_ticker="KXHIGHCHI",
+        title="Chicago High Temp",
+        subtitle="72-73°F",
+        status=status,
+        yes_bid=yes_ask - 2,
+        yes_ask=yes_ask,
+        no_bid=no_ask - 2,
+        no_ask=no_ask,
+        close_time="2026-07-15T20:00:00",
+    )
+
+
+def _ensemble_all_in_bracket(low_f: float = 72.0, high_f: float = 73.0,
+                              n: int = 31) -> EnsembleForecast:
+    """
+    Ensemble where ALL members land in [low_f, high_f) — p_model ≈ 1.0.
+    The market is at 35¢ (35%), so YES has massive edge → BUY_YES.
+    Bracket matches the default _market() bracket of B72.5 → [72, 73).
+    """
+    temp = (low_f + high_f) / 2  # e.g. 72.5
+    timestamps = pd.date_range("2026-07-15 00:00", periods=24, freq="h", tz="UTC")
+    member_cols = {f"gfs025_member{i+1:02d}": [temp] * 24 for i in range(n)}
+    df = pd.DataFrame(member_cols, index=timestamps)
+    return EnsembleForecast(
+        members_df=df,
+        models_fetched=["gfs025"],
+        lat=41.98, lon=-87.90,
+    )
+
+
+def _ensemble_all_outside_bracket(low_f: float = 72.0, high_f: float = 73.0,
+                                  n: int = 31) -> EnsembleForecast:
+    """
+    Ensemble where NO members land in [low_f, high_f) — p_model ≈ 0.0.
+    Market is at 35¢; both YES and NO have negative EV → HOLD.
+    """
+    temp = high_f + 10  # e.g. 85
+    timestamps = pd.date_range("2026-07-15 00:00", periods=24, freq="h", tz="UTC")
+    member_cols = {f"gfs025_member{i+1:02d}": [temp] * 24 for i in range(n)}
+    df = pd.DataFrame(member_cols, index=timestamps)
+    return EnsembleForecast(
+        members_df=df,
+        models_fetched=["gfs025"],
+        lat=41.98, lon=-87.90,
+    )
+
+
+def _half_in_bracket(low_f: float = 70.0, high_f: float = 75.0) -> EnsembleForecast:
+    """p_model ≈ 0.5 — near market price → minimal edge → HOLD."""
+    n = 32
+    in_temp  = (low_f + high_f) / 2   # 72.5
+    out_temp = high_f + 10            # 85
+    timestamps = pd.date_range("2026-07-15 00:00", periods=24, freq="h", tz="UTC")
+    member_cols = {}
+    for i in range(n // 2):
+        member_cols[f"gfs025_member{i+1:02d}"] = [in_temp] * 24
+    for i in range(n // 2, n):
+        member_cols[f"gfs025_member{i+1:02d}"] = [out_temp] * 24
+    df = pd.DataFrame(member_cols, index=timestamps)
+    return EnsembleForecast(
+        members_df=df,
+        models_fetched=["gfs025"],
+        lat=41.98, lon=-87.90,
+    )
+
+
+def _metar(temp_f: float = 72.0, station: str = "KORD") -> MetarObservation:
+    return MetarObservation(
+        temp_c=(temp_f - 32) * 5 / 9,
+        temp_f=temp_f,
+        station_id=station,
+        obs_time=datetime.now(timezone.utc),
+        raw_metar=f"METAR {station} AUTO 00000KT 10SM CLR",
+    )
+
+
+def _make_bot(tmp_path: Path, starting_balance: int = 50_000) -> TradingBot:
+    """Build a TradingBot wired to a tmp SQLite DB."""
+    tl  = TradeLogger(db_path=tmp_path / "test.db")
+    pt  = PaperTrader(logger_instance=tl, starting_balance_cents=starting_balance)
+    client = MagicMock(spec=KalshiClient)
+    return TradingBot(
+        mode="paper",
+        kalshi_client=client,
+        trader=pt,
+        trade_logger=tl,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fixture: silence Telegram for all tests in this file
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def no_telegram():
+    """Patch all send_* functions so no Telegram calls happen."""
+    with patch("src.main.send_trade_alert"), \
+         patch("src.main.send_daily_summary"), \
+         patch("src.main.send_error_alert"):
+        yield
+
+
+# ---------------------------------------------------------------------------
+# Single cycle — edgy signal → trade executed
+# ---------------------------------------------------------------------------
+
+def test_cycle_executes_trade_when_strong_edge(tmp_path):
+    """
+    All ensemble members in bracket + cheap market price (35¢) →
+    p_model ≈ 1.0, edge ≈ 61% → BUY_YES should be executed.
+    """
+    bot = _make_bot(tmp_path)
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+
+    bot._client.get_markets.return_value = [market]
+    bot._client.get_orderbook.return_value = Orderbook(
+        ticker=market.ticker, yes_levels=[(33, 10)], no_levels=[(63, 10)]
+    )
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={"KORD": _metar()}):
+        bot._run_cycle()
+
+    # At least one trade should have been logged
+    trades = bot._logger.get_all_trades(mode="paper")
+    assert len(trades) == 1
+    assert trades[0].side == "YES"
+    assert trades[0].status == "simulated"
+
+
+def test_cycle_balance_decreases_after_trade(tmp_path):
+    """Balance should be reduced after a successful fill."""
+    bot = _make_bot(tmp_path, starting_balance=50_000)
+    initial_balance = bot._trader.balance_cents
+
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("orderbook unavailable")
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    assert bot._trader.balance_cents < initial_balance
+
+
+def test_cycle_trade_logged_with_correct_mode(tmp_path):
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    trades = bot._logger.get_all_trades(mode="paper")
+    assert all(t.mode == "paper" for t in trades)
+
+
+# ---------------------------------------------------------------------------
+# Single cycle — no edge → HOLD, no trade
+# ---------------------------------------------------------------------------
+
+def test_cycle_no_trade_when_no_edge(tmp_path):
+    """
+    p_model ≈ 0.0 (all members outside bracket) and market at 35¢.
+    YES has negative EV. NO has EV near zero (35¢ cost, near-zero win probability
+    after fees). Expect HOLD and zero trades.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35, no_ask=65)
+    ]
+    bot._client.get_orderbook.return_value = Orderbook(
+        ticker="KXHIGHCHI-26JUL15-B72.5", yes_levels=[], no_levels=[]
+    )
+
+    # p_model ≈ 0.0 → YES edge very negative, NO needs 100% chance to have edge
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_outside_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    trades = bot._logger.get_all_trades(mode="paper")
+    assert len(trades) == 0
+
+
+def test_cycle_no_trade_when_model_matches_market(tmp_path):
+    """
+    p_model ≈ 0.5, market at ~52¢ → minimal edge → HOLD.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=52, no_ask=50)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    with patch("src.main.fetch_ensemble", return_value=_half_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    trades = bot._logger.get_all_trades(mode="paper")
+    assert len(trades) == 0
+
+
+# ---------------------------------------------------------------------------
+# Market parsing — invalid or unparseable tickers are skipped
+# ---------------------------------------------------------------------------
+
+def test_cycle_skips_unparseable_ticker(tmp_path):
+    """A market with a bad ticker format should be silently skipped."""
+    bot = _make_bot(tmp_path)
+    bad_market = MarketInfo(
+        ticker="INVALID-TICKER",
+        event_ticker="X", series_ticker="X",
+        title="X", subtitle="X", status="active",
+        yes_bid=40, yes_ask=42, no_bid=55, no_ask=58,
+        close_time=None,
+    )
+    bot._client.get_markets.return_value = [bad_market]
+
+    with patch("src.main.fetch_ensemble") as mock_ens, \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+        mock_ens.assert_not_called()
+
+    assert len(bot._logger.get_all_trades()) == 0
+
+
+def test_cycle_skips_market_with_no_ask_prices(tmp_path):
+    """A market without ask prices (illiquid) should be skipped."""
+    bot = _make_bot(tmp_path)
+    illiquid = MarketInfo(
+        ticker="KXHIGHCHI-26JUL15-B72.5",
+        event_ticker="X", series_ticker="KXHIGH",
+        title="X", subtitle="X", status="active",
+        yes_bid=None, yes_ask=None, no_bid=None, no_ask=None,
+        close_time=None,
+    )
+    bot._client.get_markets.return_value = [illiquid]
+
+    with patch("src.main.fetch_ensemble") as mock_ens, \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+        mock_ens.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Resilience — API failures don't crash the cycle
+# ---------------------------------------------------------------------------
+
+def test_cycle_continues_when_ensemble_fetch_fails(tmp_path):
+    """Ensemble failure for one market should not crash the full cycle."""
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5"),
+        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=30, no_ask=70),
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    ensemble_chi = _ensemble_all_in_bracket(72, 73)   # matches B72.5 bracket [72, 73)
+    ensemble_nyc = _ensemble_all_in_bracket(77, 78)   # matches B77.5 bracket [77, 78)
+
+    call_count = [0]
+    def side_effect(*args, **kwargs):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            raise RuntimeError("Open-Meteo timeout")
+        return ensemble_nyc
+
+    with patch("src.main.fetch_ensemble", side_effect=side_effect), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()  # should not raise
+
+    # Second market (NYC) should have been processed despite CHI failing
+    trades = bot._logger.get_all_trades()
+    assert len(trades) == 1  # only NYC trade
+
+
+def test_cycle_continues_when_metar_fetch_fails(tmp_path):
+    """METAR batch failure should not abort the cycle."""
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", side_effect=RuntimeError("METAR API down")):
+        bot._run_cycle()  # should not raise
+
+    # Trade should still happen — METAR is informational only
+    trades = bot._logger.get_all_trades()
+    assert len(trades) == 1
+
+
+def test_cycle_continues_when_no_markets(tmp_path):
+    """Empty market list should produce a quiet no-op."""
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = []
+
+    with patch("src.main.fetch_ensemble") as mock_ens, \
+         patch("src.main.fetch_multiple_metars") as mock_metar:
+        bot._run_cycle()
+        mock_ens.assert_not_called()
+        mock_metar.assert_not_called()
+
+
+def test_cycle_continues_when_market_fetch_fails(tmp_path):
+    """KalshiClient.get_markets() failure should not raise from _run_cycle."""
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.side_effect = RuntimeError("Kalshi API down")
+
+    with patch("src.main.fetch_ensemble") as mock_ens, \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()  # should not raise
+        mock_ens.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Multiple markets in one cycle
+# ---------------------------------------------------------------------------
+
+def test_cycle_processes_multiple_markets_independently(tmp_path):
+    """Each market is evaluated independently — CHI gets a trade, NYC does not."""
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),  # strong edge
+        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=52, no_ask=50),  # no edge
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    def ensemble_side_effect(*args, **kwargs):
+        lat = args[0] if args else kwargs.get("lat")
+        # CHI lat ≈ 41.98, NYC lat ≈ 40.64
+        if lat and lat > 41:
+            return _ensemble_all_in_bracket(72, 73)   # CHI → big edge (bracket [72,73))
+        return _half_in_bracket(77, 78)               # NYC → no edge (bracket [77,78))
+
+    with patch("src.main.fetch_ensemble", side_effect=ensemble_side_effect), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    trades = bot._logger.get_all_trades()
+    assert len(trades) == 1
+    assert trades[0].ticker == "KXHIGHCHI-26JUL15-B72.5"
+
+
+# ---------------------------------------------------------------------------
+# Risk manager blocking
+# ---------------------------------------------------------------------------
+
+def test_cycle_respects_risk_manager_block(tmp_path):
+    """
+    If risk manager rejects a trade, no execution should happen.
+    We simulate this by reducing the balance to almost zero so the
+    single-bet limit blocks all trades.
+    """
+    bot = _make_bot(tmp_path, starting_balance=1)  # $0.01 — nothing to trade
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    trades = bot._logger.get_all_trades()
+    assert len(trades) == 0
+
+
+# ---------------------------------------------------------------------------
+# Halt flag
+# ---------------------------------------------------------------------------
+
+def test_cycle_sets_halt_flag_on_drawdown(tmp_path):
+    """
+    When the balance falls below MAX_DRAWDOWN_CENTS threshold, risk_manager
+    returns is_halt=True. The bot should set self._halt = True.
+
+    We simulate this by patching check_trade to return a halt decision.
+    """
+    from src.strategy.risk_manager import RiskDecision
+
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    halt_decision = RiskDecision(
+        approved=False,
+        reason="PERMANENT HALT: drawdown exceeded",
+        is_halt=True,
+    )
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}), \
+         patch("src.main.check_trade", return_value=halt_decision):
+        bot._run_cycle()
+
+    assert bot._halt is True
+
+
+# ---------------------------------------------------------------------------
+# _count_consecutive_losses
+# ---------------------------------------------------------------------------
+
+def test_count_consecutive_losses_zero_when_no_outcomes(tmp_path):
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+    assert _count_consecutive_losses(tl, mode="paper") == 0
+
+
+def test_count_consecutive_losses_counts_tail_losses(tmp_path):
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+    # Log 3 trades and record 2 losses then 1 win
+    def _log(tl):
+        return tl.log_trade(
+            mode="paper", ticker="KXHIGH-CHI-20260715-73", city="chicago",
+            side="YES", price_cents=40, quantity=5, total_cost_cents=200,
+            edge=0.20, p_model=0.60, reason="x", status="simulated",
+        )
+
+    tid1 = _log(tl)
+    tid2 = _log(tl)
+    tid3 = _log(tl)
+    tl.log_outcome(tid1, "yes", won=True,  pnl_cents=55.8)   # win — resets streak
+    tl.log_outcome(tid2, "no",  won=False, pnl_cents=0.0)    # loss
+    tl.log_outcome(tid3, "no",  won=False, pnl_cents=0.0)    # loss
+
+    # Most recent 2 are losses, but tid1 win happened before them.
+    # Walking backwards: tid3 loss, tid2 loss, tid1 WIN → streak = 2
+    assert _count_consecutive_losses(tl, mode="paper") == 2
+
+
+def test_count_consecutive_losses_resets_on_win(tmp_path):
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+
+    def _log(tl):
+        return tl.log_trade(
+            mode="paper", ticker="KXHIGH-CHI-20260715-73", city="chicago",
+            side="YES", price_cents=40, quantity=5, total_cost_cents=200,
+            edge=0.20, p_model=0.60, reason="x", status="simulated",
+        )
+
+    tid1 = _log(tl)
+    tid2 = _log(tl)
+    tl.log_outcome(tid1, "no",  won=False, pnl_cents=0.0)   # loss
+    tl.log_outcome(tid2, "yes", won=True,  pnl_cents=55.8)  # win (most recent)
+
+    # Most recent is a WIN → consecutive = 0
+    assert _count_consecutive_losses(tl, mode="paper") == 0
+
+
+# ---------------------------------------------------------------------------
+# Daily summary trigger
+# ---------------------------------------------------------------------------
+
+def test_daily_summary_fires_at_2359_et(tmp_path):
+    """At 23:59 ET the daily summary should be sent once."""
+    bot = _make_bot(tmp_path)
+
+    # 23:59 Eastern = 04:59 UTC next day in winter (UTC-5)
+    import pytz
+    et = pytz.timezone("America/New_York")
+    fake_now = et.localize(datetime(2026, 7, 15, 23, 59, 0))
+
+    with patch("src.main.send_daily_summary") as mock_summary, \
+         patch("src.monitoring.telegram_alerts.send_daily_summary"), \
+         patch("src.main.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_now
+        bot._maybe_send_daily_summary()
+        mock_summary.assert_called_once()
+
+
+def test_daily_summary_not_fired_twice_same_day(tmp_path):
+    """If already sent today, _maybe_send_daily_summary should do nothing."""
+    bot = _make_bot(tmp_path)
+
+    import pytz
+    et = pytz.timezone("America/New_York")
+    today = date(2026, 7, 15)
+    fake_now = et.localize(datetime(2026, 7, 15, 23, 59, 30))
+
+    bot._last_summary_date = today  # already sent
+
+    with patch("src.main.send_daily_summary") as mock_summary, \
+         patch("src.main.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_now
+        bot._maybe_send_daily_summary()
+        mock_summary.assert_not_called()
+
+
+def test_daily_summary_not_fired_before_2359(tmp_path):
+    """Before 23:59 ET, the summary should not fire."""
+    bot = _make_bot(tmp_path)
+
+    import pytz
+    et = pytz.timezone("America/New_York")
+    fake_now = et.localize(datetime(2026, 7, 15, 18, 0, 0))  # 6 PM ET
+
+    with patch("src.main.send_daily_summary") as mock_summary, \
+         patch("src.main.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_now
+        bot._maybe_send_daily_summary()
+        mock_summary.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Graceful shutdown
+# ---------------------------------------------------------------------------
+
+def test_stop_sets_stop_flag(tmp_path):
+    bot = _make_bot(tmp_path)
+    assert bot._stop is False
+    bot.stop(reason="test")
+    assert bot._stop is True
+
+
+def test_stop_does_not_raise(tmp_path):
+    bot = _make_bot(tmp_path)
+    bot.stop()  # should not raise
+
+
+# ---------------------------------------------------------------------------
+# Portfolio building
+# ---------------------------------------------------------------------------
+
+def test_build_portfolio_reflects_open_trades(tmp_path):
+    """Open trades should appear in the portfolio."""
+    bot = _make_bot(tmp_path)
+
+    # Manually log a trade without an outcome (open position)
+    bot._logger.log_trade(
+        mode="paper", ticker="KXHIGH-CHI-20260715-73", city="chicago",
+        side="YES", price_cents=40, quantity=5, total_cost_cents=200,
+        edge=0.20, p_model=0.60, reason="x", status="simulated",
+        simulated_balance_cents=49800,
+    )
+
+    portfolio = bot._build_portfolio()
+    assert len(portfolio.open_positions) == 1
+    assert portfolio.open_positions[0].ticker == "KXHIGH-CHI-20260715-73"
+    assert portfolio.open_positions[0].cost_cents == 200
+
+
+def test_build_portfolio_balance_matches_paper_trader(tmp_path):
+    """Portfolio balance should equal PaperTrader.balance_cents."""
+    bot = _make_bot(tmp_path, starting_balance=42_000)
+    portfolio = bot._build_portfolio()
+    assert portfolio.live_balance_cents == 42_000
+
+
+# ---------------------------------------------------------------------------
+# Win/loss counts in daily summary (bug fix: previously hardcoded to 0)
+# ---------------------------------------------------------------------------
+
+def test_daily_summary_sends_real_win_loss_counts(tmp_path):
+    """
+    The daily summary must send actual win/loss counts from the DB,
+    not the hardcoded zeros that were present before the fix.
+    """
+    bot = _make_bot(tmp_path)
+
+    # Log two trades and settle them — one win, one loss.
+    def _log():
+        return bot._logger.log_trade(
+            mode="paper", ticker="KXHIGH-CHI-20260715-73", city="chicago",
+            side="YES", price_cents=40, quantity=5, total_cost_cents=200,
+            edge=0.20, p_model=0.60, reason="x", status="simulated",
+        )
+
+    tid1 = _log()
+    tid2 = _log()
+    bot._logger.log_outcome(tid1, "yes", won=True,  pnl_cents=55.8)
+    bot._logger.log_outcome(tid2, "no",  won=False, pnl_cents=0.0)
+
+    import pytz
+    et = pytz.timezone("America/New_York")
+    fake_now = et.localize(datetime(2026, 7, 15, 23, 59, 0))
+
+    with patch("src.main.send_daily_summary") as mock_summary, \
+         patch("src.main.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_now
+        bot._maybe_send_daily_summary()
+
+    mock_summary.assert_called_once()
+    call_kwargs = mock_summary.call_args[1]
+    assert call_kwargs["win_count"] == 1
+    assert call_kwargs["loss_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# _halt stops mid-cycle processing (bug fix: was not checked between markets)
+# ---------------------------------------------------------------------------
+
+def test_halt_mid_cycle_stops_remaining_markets(tmp_path):
+    """
+    If _halt is set True by the first market's risk check, the second market
+    in the same cycle must NOT be processed.
+    """
+    from src.strategy.risk_manager import RiskDecision
+
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),
+        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=35),
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    halt_decision = RiskDecision(
+        approved=False,
+        reason="PERMANENT HALT: drawdown exceeded",
+        is_halt=True,
+    )
+
+    ensemble_call_count = [0]
+    def ensemble_side_effect(*args, **kwargs):
+        ensemble_call_count[0] += 1
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=ensemble_side_effect), \
+         patch("src.main.fetch_multiple_metars", return_value={}), \
+         patch("src.main.check_trade", return_value=halt_decision):
+        bot._run_cycle()
+
+    # With halt mid-cycle, only the first market should have fetched ensemble.
+    # The second market loop iteration should break immediately.
+    assert ensemble_call_count[0] == 1
+    assert bot._halt is True
+
+
+# ---------------------------------------------------------------------------
+# TradeLogger: new public methods
+# ---------------------------------------------------------------------------
+
+def test_get_daily_win_loss_counts_correct(tmp_path):
+    """get_daily_win_loss_counts() should return accurate counts."""
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+
+    def _log():
+        return tl.log_trade(
+            mode="paper", ticker="KXHIGH-CHI-20260715-73", city="chicago",
+            side="YES", price_cents=40, quantity=5, total_cost_cents=200,
+            edge=0.20, p_model=0.60, reason="x", status="simulated",
+        )
+
+    tid1 = _log()
+    tid2 = _log()
+    tid3 = _log()
+    tl.log_outcome(tid1, "yes", won=True,  pnl_cents=55.8)
+    tl.log_outcome(tid2, "yes", won=True,  pnl_cents=55.8)
+    tl.log_outcome(tid3, "no",  won=False, pnl_cents=0.0)
+
+    wins, losses = tl.get_daily_win_loss_counts(mode="paper")
+    assert wins == 2
+    assert losses == 1
+
+
+def test_get_daily_win_loss_counts_zero_when_empty(tmp_path):
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+    wins, losses = tl.get_daily_win_loss_counts(mode="paper")
+    assert wins == 0
+    assert losses == 0
+
+
+def test_get_consecutive_losses_via_trade_logger(tmp_path):
+    """TradeLogger.get_consecutive_losses() should delegate correctly."""
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+
+    def _log():
+        return tl.log_trade(
+            mode="paper", ticker="KXHIGH-CHI-20260715-73", city="chicago",
+            side="YES", price_cents=40, quantity=5, total_cost_cents=200,
+            edge=0.20, p_model=0.60, reason="x", status="simulated",
+        )
+
+    tid1 = _log()
+    tid2 = _log()
+    tid3 = _log()
+    tl.log_outcome(tid1, "yes", won=True,  pnl_cents=55.8)  # win resets
+    tl.log_outcome(tid2, "no",  won=False, pnl_cents=0.0)   # loss
+    tl.log_outcome(tid3, "no",  won=False, pnl_cents=0.0)   # loss (most recent)
+
+    assert tl.get_consecutive_losses(mode="paper") == 2
+
+
+def test_get_consecutive_losses_filters_by_mode(tmp_path):
+    """Consecutive losses for 'live' mode should not count 'paper' trades."""
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+
+    tid = tl.log_trade(
+        mode="paper", ticker="KXHIGH-CHI-20260715-73", city="chicago",
+        side="YES", price_cents=40, quantity=5, total_cost_cents=200,
+        edge=0.20, p_model=0.60, reason="x", status="simulated",
+    )
+    tl.log_outcome(tid, "no", won=False, pnl_cents=0.0)
+
+    # No live trades — should be 0
+    assert tl.get_consecutive_losses(mode="live") == 0
+
+
+# ---------------------------------------------------------------------------
+# Orderbook price divergence warning (paper trader)
+# ---------------------------------------------------------------------------
+
+def test_paper_trader_logs_warning_on_large_divergence(tmp_path, caplog):
+    """
+    When orderbook price diverges > 5¢ from signal price, a warning should
+    be logged. The trade should still execute — divergence doesn't block it.
+    """
+    import logging
+    from src.execution.paper_trader import PaperTrader
+    from src.execution.trade_logger import TradeLogger
+    from src.data.kalshi_client import Orderbook
+    from src.strategy.signals import Signal, TradeSignal, EVResult
+    from src.strategy.position_sizer import SizingResult
+
+    tl = TradeLogger(db_path=tmp_path / "test.db")
+    pt = PaperTrader(logger_instance=tl, starting_balance_cents=50_000)
+
+    # Signal price = 40¢, orderbook price = 100 - 34 = 66¢ → divergence = 26¢ >> 5¢
+    ev = EVResult(
+        side="YES", p_model=0.80, p_market=0.40, cost_cents=40,
+        gross_win_cents=60, net_win_cents=55.8, ev_cents=28.0, edge=0.70,
+        fee_cents=4.2,
+    )
+    signal = TradeSignal(
+        ticker="KXHIGH-CHI-20240715-73", city="chicago",
+        signal=Signal.BUY_YES, ev=ev, p_model=0.80,
+        market_yes_ask=40, market_no_ask=60,
+    )
+    sizing = SizingResult(
+        bet_cents=200, kelly_fraction=0.20, kelly_bet_cents=200,
+        live_bankroll=50_000, cap_reason=None,
+    )
+    # no_bid = 34 → YES ask = 100 - 34 = 66; signal_price = 40 → divergence = 26
+    extreme_ob = Orderbook(
+        ticker="KXHIGH-CHI-20240715-73",
+        yes_levels=[(38, 5)],
+        no_levels=[(34, 5)],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="src.execution.paper_trader"):
+        result = pt.execute(signal, sizing, extreme_ob)
+
+    assert result is not None  # trade still executed
+    assert any("diverges" in record.message for record in caplog.records)
