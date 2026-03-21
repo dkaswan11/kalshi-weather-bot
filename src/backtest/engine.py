@@ -493,7 +493,7 @@ class BacktestEngine:
                 "profit_factor": summary.profit_factor,
             }
             logger.info(
-                "Sensitivity [%s, threshold=%.3f]: %d trades, P&L=$%.2f, win=%.1%%",
+                "Sensitivity [%s, threshold=%.3f]: %d trades, P&L=$%.2f, win=%.1f%%",
                 label, threshold, summary.n_trades,
                 summary.total_pnl_cents / 100, summary.win_rate * 100,
             )
@@ -584,3 +584,129 @@ def _compute_sharpe(pnl_series: list[float], annual_factor: float = 252.0) -> fl
     if std == 0:
         return 0.0
     return float(mean / std * math.sqrt(annual_factor))
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import argparse
+    from datetime import date as _date, timedelta as _timedelta
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-8s %(name)s — %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    # ------------------------------------------------------------------
+    # CLI args
+    # ------------------------------------------------------------------
+    parser = argparse.ArgumentParser(
+        description="Run walk-forward backtest on historical KXHIGH markets.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        "--start",
+        default=(_date.today() - _timedelta(days=180)).isoformat(),
+        help="Start date (YYYY-MM-DD)",
+    )
+    parser.add_argument(
+        "--end",
+        default=(_date.today() - _timedelta(days=1)).isoformat(),
+        help="End date (YYYY-MM-DD)",
+    )
+    parser.add_argument(
+        "--window", type=int, default=60,
+        help="Walk-forward window size in days",
+    )
+    parser.add_argument(
+        "--bankroll", type=int, default=50_000,
+        help="Starting simulated bankroll in cents (50000 = $500)",
+    )
+    parser.add_argument(
+        "--sensitivity", action="store_true",
+        help="Run parameter sensitivity analysis after main backtest",
+    )
+    parser.add_argument(
+        "--output", default=None,
+        help="Save full results to this JSON path (e.g. data/backtest_results.json)",
+    )
+    parser.add_argument(
+        "--series", default="KXHIGH",
+        help=(
+            "Kalshi series ticker to backtest. "
+            "Use 'KXHIGH' (default) for all supported city series, "
+            "or a specific series like 'KXHIGHCHI' for just Chicago."
+        ),
+    )
+    args = parser.parse_args()
+
+    # ------------------------------------------------------------------
+    # Load data
+    # ------------------------------------------------------------------
+    from src.backtest.data_loader import DataLoader, ALL_WEATHER_SERIES
+
+    # Try to authenticate with Kalshi so we can fetch settled markets.
+    # If keys aren't configured (dev/test environment), fall back to
+    # cache-only mode — DataLoader.load() returns [] and warns gracefully.
+    kalshi_client = None
+    try:
+        from src.data.kalshi_client import KalshiClient
+        kalshi_client = KalshiClient()
+        logger.info("Kalshi client authenticated — will fetch settled markets if not cached.")
+    except Exception as exc:
+        logger.warning(
+            "Could not initialise KalshiClient (%s). "
+            "Running in cache-only mode — backtest requires pre-cached data in data/cache/.",
+            exc,
+        )
+
+    loader = DataLoader(kalshi_client=kalshi_client)
+
+    print(f"\nLoading historical data: {args.series} {args.start} → {args.end}")
+    rows = loader.load(args.series, args.start, args.end)
+
+    if not rows:
+        print(
+            "\n  No backtest data found.\n"
+            "  Options:\n"
+            "    1. Configure Kalshi API keys in .env so settled markets can be fetched.\n"
+            "    2. Provide pre-cached CSVs in data/cache/ (see data_loader.py docstring).\n"
+            "    3. Narrow the date range: some date ranges have fewer settled markets.\n"
+        )
+        sys.exit(0)
+
+    print(f"  Loaded {len(rows)} rows across "
+          f"{len({r.market.date for r in rows})} unique dates.")
+
+    # ------------------------------------------------------------------
+    # Run backtest
+    # ------------------------------------------------------------------
+    engine = BacktestEngine(
+        window_days=args.window,
+        starting_bankroll_cents=args.bankroll,
+    )
+
+    print(f"\nRunning walk-forward backtest (window={args.window}d, "
+          f"bankroll=${args.bankroll/100:.0f}) …")
+    summary = engine.run(rows)
+    summary.print_report()
+
+    # ------------------------------------------------------------------
+    # Sensitivity analysis (optional)
+    # ------------------------------------------------------------------
+    if args.sensitivity:
+        print("\nRunning parameter sensitivity analysis …")
+        engine.run_sensitivity(rows)
+
+    # ------------------------------------------------------------------
+    # Save results (optional)
+    # ------------------------------------------------------------------
+    if args.output:
+        BacktestEngine.save_results(summary, Path(args.output))
+    else:
+        print(
+            "  Tip: pass --output data/backtest_results.json to save full results.\n"
+        )

@@ -16,68 +16,90 @@ from src.backtest.data_loader import (
     WeatherRecord,
     BacktestRow,
     parse_ticker,
-    CITY_CODE_MAP,
+    CITY_CODE_MAP,    # backwards-compat alias for CITY_SUFFIX_MAP
+    CITY_SUFFIX_MAP,
+    ALL_WEATHER_SERIES,
     _date_to_ts,
 )
 
 
 # ---------------------------------------------------------------------------
 # parse_ticker
+#
+# Real Kalshi ticker format (2026):
+#   KXHIGH{SUFFIX}-{YYMONDD}-{BRACKET}
+#   e.g. KXHIGHCHI-26MAR22-B64.5 → chicago, 2026-03-22, bracket [64, 65)
 # ---------------------------------------------------------------------------
 
-def test_parse_ticker_exact_temperature():
-    """KXHIGH-CHI-20240715-73 → chicago, 2024-07-15, bracket [73, 74)."""
-    result = parse_ticker("KXHIGH-CHI-20240715-73")
+def test_parse_ticker_bracket_market():
+    """KXHIGHCHI-26MAR22-B64.5 → chicago, 2026-03-22, bracket [64, 65)."""
+    result = parse_ticker("KXHIGHCHI-26MAR22-B64.5")
     assert result is not None
     assert result["city"] == "chicago"
-    assert result["date"] == "2024-07-15"
+    assert result["date"] == "2026-03-22"
+    assert result["bracket_low"] == 64.0
+    assert result["bracket_high"] == 65.0
+
+
+def test_parse_ticker_whole_number_bracket():
+    """KXHIGHCHI-24JUL15-B73.5 → bracket [73, 74)."""
+    result = parse_ticker("KXHIGHCHI-24JUL15-B73.5")
+    assert result is not None
     assert result["bracket_low"] == 73.0
     assert result["bracket_high"] == 74.0
 
 
-def test_parse_ticker_range_bracket():
-    """KXHIGH-CHI-20240715-70T75 → bracket [70, 75)."""
-    result = parse_ticker("KXHIGH-CHI-20240715-70T75")
-    assert result is not None
-    assert result["bracket_low"] == 70.0
-    assert result["bracket_high"] == 75.0
-
-
 def test_parse_ticker_nyc():
-    """City code NYC → new_york."""
-    result = parse_ticker("KXHIGH-NYC-20240801-85")
+    """City suffix NY0 → new_york."""
+    result = parse_ticker("KXHIGHNY0-24AUG01-B85.5")
     assert result is not None
     assert result["city"] == "new_york"
 
 
 def test_parse_ticker_case_insensitive():
     """Parser should be case-insensitive for the ticker."""
-    result = parse_ticker("kxhigh-chi-20240715-73")
+    result = parse_ticker("kxhighchi-26mar22-b64.5")
     assert result is not None
+    assert result["city"] == "chicago"
+
+
+def test_parse_ticker_threshold_returns_none():
+    """Threshold markets (T prefix) are above/below markets — not bracket markets, skip them."""
+    result = parse_ticker("KXHIGHCHI-26MAR22-T65")
+    assert result is None
 
 
 def test_parse_ticker_unknown_city_returns_none():
-    """Unknown city code should return None."""
-    result = parse_ticker("KXHIGH-ZZZ-20240715-73")
+    """Unknown city suffix should return None."""
+    result = parse_ticker("KXHIGHZZZ-24JUL15-B73.5")
     assert result is None
 
 
 def test_parse_ticker_wrong_prefix_returns_none():
     """Wrong series prefix should return None."""
-    result = parse_ticker("KXLOW-CHI-20240715-73")
+    result = parse_ticker("KXLOWCHI-26MAR22-B64.5")
     assert result is None
 
 
 def test_parse_ticker_bad_date_returns_none():
-    """Invalid date (month 99) should return None."""
-    result = parse_ticker("KXHIGH-CHI-20249915-73")
+    """Invalid month abbreviation should return None."""
+    result = parse_ticker("KXHIGHCHI-26XYZ22-B64.5")
     assert result is None
 
 
 def test_parse_ticker_bad_bracket_returns_none():
-    """Non-numeric bracket should return None."""
-    result = parse_ticker("KXHIGH-CHI-20240715-NOTANUMBER")
+    """Non-numeric bracket value should return None."""
+    result = parse_ticker("KXHIGHCHI-26MAR22-BNOTNUM")
     assert result is None
+
+
+def test_parse_ticker_all_supported_cities():
+    """All series in ALL_WEATHER_SERIES should parse to a known city."""
+    import re
+    for series in ALL_WEATHER_SERIES:
+        suffix = re.sub(r"^KXHIGH", "", series)
+        city = CITY_SUFFIX_MAP.get(suffix)
+        assert city is not None, f"{series} not in CITY_SUFFIX_MAP"
 
 
 # ---------------------------------------------------------------------------
@@ -293,8 +315,15 @@ def test_load_weather_record_returns_none_on_failure(tmp_path):
 def test_load_settled_markets_returns_empty_without_client(tmp_path):
     """Without a KalshiClient, should return empty list (not crash)."""
     loader = DataLoader(cache_dir=tmp_path, kalshi_client=None)
-    result = loader.load_settled_markets("KXHIGH", "2024-01-01", "2024-06-30")
+    result = loader.load_settled_markets("KXHIGHCHI", "2024-01-01", "2024-06-30")
     assert result == []
+
+
+def test_load_settled_markets_accepts_list_of_series(tmp_path):
+    """load_settled_markets accepts a list of series tickers."""
+    loader = DataLoader(cache_dir=tmp_path, kalshi_client=None)
+    result = loader.load_settled_markets(["KXHIGHCHI", "KXHIGHMIA"], "2024-01-01", "2024-06-30")
+    assert result == []   # no client, so empty — but no crash
 
 
 # ---------------------------------------------------------------------------

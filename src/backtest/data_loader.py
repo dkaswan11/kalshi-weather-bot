@@ -43,9 +43,9 @@ import hashlib
 import logging
 import re
 from dataclasses import dataclass, field, asdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 import numpy as np
 import requests
@@ -58,20 +58,64 @@ _ARCHIVE_URL  = "https://archive-api.open-meteo.com/v1/archive"
 _FORECAST_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 _REQUEST_TIMEOUT = 30
 
-# Mapping from 3-letter Kalshi city codes → canonical city name (matches risk_manager.CITY_COORDS)
-CITY_CODE_MAP: dict[str, str] = {
-    "CHI": "chicago",      "NYC": "new_york",     "LAX": "los_angeles",
-    "MIA": "miami",        "PHX": "phoenix",       "DEN": "denver",
-    "SEA": "seattle",      "BOS": "boston",        "ATL": "atlanta",
-    "DAL": "dallas",       "DFW": "dallas",        "HOU": "houston",
-    "MSP": "minneapolis",  "DET": "detroit",       "PHL": "philadelphia",
-    "SFO": "san_francisco","LAS": "las_vegas",     "PDX": "portland",
-    "CLT": "charlotte",    "BNA": "nashville",     "MCI": "kansas_city",
-    "SLC": "salt_lake_city","MSY": "new_orleans",  "CVG": "cincinnati",
-    "IND": "indianapolis", "STL": "st_louis",      "MEM": "memphis",
-    "TPA": "tampa",        "SAT": "san_antonio",   "SAN": "san_diego",
-    "SMF": "sacramento",
+# ---------------------------------------------------------------------------
+# Kalshi weather series registry
+#
+# Actual Kalshi ticker format (as of 2026): KXHIGH{SUFFIX}-{YYMONDD}-{BRACKET}
+#   e.g. KXHIGHCHI-26MAR22-B64.5
+#
+#   SUFFIX   = city suffix in the series name (part after "KXHIGH")
+#   YYMONDD  = date encoded as 2-digit year + 3-letter month + 2-digit day
+#              e.g. 26MAR22 → 2026-03-22
+#   BRACKET  = B{midpoint}  → bracket [midpoint-0.5, midpoint+0.5)
+#                             e.g. B64.5 → [64, 65)
+#            = T{threshold} → above/below threshold market (skipped for bracket strategy)
+# ---------------------------------------------------------------------------
+
+# Map from the suffix after "KXHIGH" in a series ticker → canonical city name.
+# Only cities that have entries in CITY_COORDS are included.
+CITY_SUFFIX_MAP: dict[str, str] = {
+    "CHI":   "chicago",
+    "MIA":   "miami",
+    "LAX":   "los_angeles",
+    "TBOS":  "boston",
+    "TSEA":  "seattle",
+    "TMIN":  "minneapolis",
+    "TPHX":  "phoenix",
+    "DEN":   "denver",
+    "THOU":  "houston",
+    "TDAL":  "dallas",
+    "TSFO":  "san_francisco",
+    "TATL":  "atlanta",
+    "TLV":   "las_vegas",
+    "PHIL":  "philadelphia",
+    "TSATX": "san_antonio",
+    "NY0":   "new_york",
 }
+
+# Backwards-compatibility alias (tests and external code may import CITY_CODE_MAP).
+CITY_CODE_MAP = CITY_SUFFIX_MAP
+
+# All active Kalshi daily-high-temperature series that map to cities in CITY_COORDS.
+# Pass this list (or a subset) to DataLoader.load() instead of the old "KXHIGH" shorthand.
+ALL_WEATHER_SERIES: list[str] = [
+    "KXHIGHCHI",    # Chicago
+    "KXHIGHMIA",    # Miami
+    "KXHIGHLAX",    # Los Angeles
+    "KXHIGHTBOS",   # Boston
+    "KXHIGHTSEA",   # Seattle
+    "KXHIGHTMIN",   # Minneapolis
+    "KXHIGHTPHX",   # Phoenix
+    "KXHIGHDEN",    # Denver
+    "KXHIGHTHOU",   # Houston
+    "KXHIGHTDAL",   # Dallas
+    "KXHIGHTSFO",   # San Francisco
+    "KXHIGHTATL",   # Atlanta
+    "KXHIGHTLV",    # Las Vegas
+    "KXHIGHPHIL",   # Philadelphia
+    "KXHIGHTSATX",  # San Antonio
+    "KXHIGHNY0",    # New York
+]
 
 # City → (lat, lon) — duplicated from risk_manager so data_loader has no strategy import.
 CITY_COORDS: dict[str, tuple[float, float]] = {
@@ -134,23 +178,33 @@ class BacktestRow:
 # Ticker parsing
 # ---------------------------------------------------------------------------
 
-# Kalshi temperature ticker format (KXHIGH series):
-#   KXHIGH-{CITY3}-{YYYYMMDD}-{TEMP}
-#   e.g. KXHIGH-CHI-20240715-73   (Chicago, July 15 2024, bracket starting at 73°F)
+# Kalshi temperature ticker format (actual as of 2026):
+#   KXHIGH{SUFFIX}-{YYMONDD}-{BRACKET}
+#   e.g. KXHIGHCHI-26MAR22-B64.5   (Chicago, March 22 2026, bracket [64, 65))
+#        KXHIGHTBOS-26MAR22-T56    (Boston, threshold above/below 56° — skipped)
 #
-# The bracket is always 1°F wide for exact-temperature markets.
-# For range markets the format may be KXHIGH-CHI-20240715-70T75 (bracket [70, 75)).
+# BRACKET types:
+#   B{midpoint} — bracket market, [midpoint-0.5, midpoint+0.5)
+#   T{temp}     — threshold market (above OR below), not usable as a bracket → returns None
 _TICKER_RE = re.compile(
-    r"KXHIGH-(?P<city>[A-Z]{2,4})-(?P<date>\d{8})-(?P<bracket>.+)",
+    r"KXHIGH(?P<suffix>[A-Z0-9]+)-(?P<date>\d{2}[A-Z]{3}\d{2})-(?P<bracket>[BT]\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
 
 
 def parse_ticker(ticker: str) -> Optional[dict]:
     """
-    Parse a KXHIGH market ticker into its components.
+    Parse a Kalshi KXHIGH market ticker into its components.
 
-    Returns None if the ticker doesn't match the expected format.
+    Supports the current Kalshi format: KXHIGH{SUFFIX}-{YYMONDD}-{BRACKET}
+    e.g. KXHIGHCHI-26MAR22-B64.5 → chicago, 2026-03-22, bracket [64, 65)
+
+    Returns None if:
+    - The ticker doesn't match the KXHIGH format
+    - The city suffix is not in CITY_SUFFIX_MAP
+    - The date cannot be parsed
+    - The bracket is a threshold market (T prefix) — we only trade brackets
+
     Returned dict keys: city (str), date (str YYYY-MM-DD),
                         bracket_low (float), bracket_high (float).
     """
@@ -158,36 +212,35 @@ def parse_ticker(ticker: str) -> Optional[dict]:
     if not m:
         return None
 
-    city_code = m.group("city").upper()
-    city = CITY_CODE_MAP.get(city_code)
-    if city is None:
-        logger.warning("parse_ticker: unknown city code %r in %r", city_code, ticker)
+    # Threshold markets (T prefix) are above/below markets — skip them.
+    # We only trade bracket (B prefix) markets where the bracket is unambiguous.
+    bracket_str = m.group("bracket").upper()
+    if bracket_str.startswith("T"):
         return None
 
-    raw_date = m.group("date")   # YYYYMMDD
+    suffix = m.group("suffix").upper()
+    city = CITY_SUFFIX_MAP.get(suffix)
+    if city is None:
+        logger.warning("parse_ticker: unknown city suffix %r in %r", suffix, ticker)
+        return None
+
+    # Date format: YYMONDD → e.g. 26MAR22 → 2026-03-22
+    raw_date = m.group("date")
     try:
-        parsed_date = date(int(raw_date[:4]), int(raw_date[4:6]), int(raw_date[6:8]))
+        parsed_date = datetime.strptime(raw_date.upper(), "%y%b%d").date()
     except ValueError:
         logger.warning("parse_ticker: bad date %r in %r", raw_date, ticker)
         return None
 
-    # Parse bracket: either a single number (1°F wide) or "LOWtHIGH" range
-    bracket_str = m.group("bracket").upper()
-    if "T" in bracket_str:
-        parts = bracket_str.split("T")
-        try:
-            bracket_low  = float(parts[0])
-            bracket_high = float(parts[1])
-        except (ValueError, IndexError):
-            logger.warning("parse_ticker: bad bracket %r in %r", bracket_str, ticker)
-            return None
-    else:
-        try:
-            bracket_low  = float(bracket_str)
-            bracket_high = bracket_low + 1.0
-        except ValueError:
-            logger.warning("parse_ticker: bad bracket %r in %r", bracket_str, ticker)
-            return None
+    # Bracket: B{midpoint} → [midpoint-0.5, midpoint+0.5)
+    # e.g. B64.5 → [64.0, 65.0)
+    try:
+        midpoint     = float(bracket_str[1:])   # remove "B" prefix
+        bracket_low  = midpoint - 0.5
+        bracket_high = midpoint + 0.5
+    except ValueError:
+        logger.warning("parse_ticker: bad bracket value %r in %r", bracket_str, ticker)
+        return None
 
     return {
         "city": city,
@@ -244,22 +297,38 @@ class DataLoader:
 
     def load(
         self,
-        series_ticker: str,
+        series_ticker: Union[str, list[str]],
         start_date: str,
         end_date: str,
     ) -> list[BacktestRow]:
         """
         Load a complete backtest dataset for a date range.
 
+        Args:
+            series_ticker: A single Kalshi series ticker (e.g. "KXHIGHCHI"),
+                           a list of tickers, or "KXHIGH" as shorthand for
+                           ALL_WEATHER_SERIES (all supported cities).
+            start_date:    YYYY-MM-DD start of backtest range (inclusive).
+            end_date:      YYYY-MM-DD end of backtest range (inclusive).
+
         Fetches (or loads from cache) both Kalshi market results and
         historical weather forecasts, then joins them by (city, date).
 
         Returns rows sorted by date, oldest first.
         """
-        markets = self.load_settled_markets(series_ticker, start_date, end_date)
+        # Expand shorthand "KXHIGH" → all city series
+        if series_ticker == "KXHIGH":
+            series_list = ALL_WEATHER_SERIES
+        elif isinstance(series_ticker, str):
+            series_list = [series_ticker]
+        else:
+            series_list = list(series_ticker)
+
+        markets = self.load_settled_markets(series_list, start_date, end_date)
         if not markets:
+            display = series_ticker if isinstance(series_ticker, str) else f"{len(series_list)} series"
             logger.warning("load: no settled markets found for %s %s–%s",
-                           series_ticker, start_date, end_date)
+                           display, start_date, end_date)
             return []
 
         # Collect all unique (city, date) pairs so we can batch-fetch weather
@@ -294,69 +363,102 @@ class DataLoader:
 
     def load_settled_markets(
         self,
-        series_ticker: str,
+        series_tickers: Union[str, list[str]],
         start_date: str,
         end_date: str,
     ) -> list[MarketRecord]:
         """
-        Load settled Kalshi markets, using cache if available.
+        Load settled Kalshi markets for one or more series, using per-series cache.
+
+        Each series is cached separately so adding a new city doesn't invalidate
+        the cache for cities already fetched.
         """
-        cache_path = self._market_cache_path(series_ticker, start_date, end_date)
+        if isinstance(series_tickers, str):
+            series_tickers = [series_tickers]
 
-        if cache_path.exists():
-            logger.info("load_settled_markets: loading from cache %s", cache_path)
-            return self._read_market_csv(cache_path)
+        all_markets: list[MarketRecord] = []
+        for series in series_tickers:
+            cache_path = self._market_cache_path(series, start_date, end_date)
 
-        if self._kalshi is None:
-            logger.warning(
-                "load_settled_markets: no KalshiClient provided and no cache at %s. "
-                "Returning empty list.",
-                cache_path,
-            )
-            return []
+            if cache_path.exists():
+                logger.info("load_settled_markets[%s]: loading from cache %s", series, cache_path)
+                all_markets.extend(self._read_market_csv(cache_path))
+                continue
 
-        markets = self._fetch_settled_markets(series_ticker, start_date, end_date)
-        self._write_market_csv(cache_path, markets)
-        return markets
+            if self._kalshi is None:
+                logger.warning(
+                    "load_settled_markets[%s]: no KalshiClient and no cache at %s. Skipping.",
+                    series, cache_path,
+                )
+                continue
+
+            markets = self._fetch_settled_markets(series, start_date, end_date)
+            self._write_market_csv(cache_path, markets)
+            all_markets.extend(markets)
+
+        return all_markets
 
     def _fetch_settled_markets(
         self, series_ticker: str, start_date: str, end_date: str
     ) -> list[MarketRecord]:
-        """Fetch all settled markets via Kalshi API, filter to date range."""
-        from src.data.kalshi_client import _retry
+        """
+        Fetch all settled markets via raw HTTP, bypassing the SDK's pydantic model.
+
+        Why raw requests instead of the SDK's get_markets()?
+        The Kalshi API now returns status='finalized' for resolved markets.
+        The installed SDK (2.1.4) only allows ('initialized', 'active', 'closed',
+        'settled', 'determined') in its pydantic model — so it raises
+        ValidationError before we ever see the data. Making the HTTP call
+        ourselves and parsing the raw JSON avoids this entirely.
+        """
+        _BASE = "https://api.elections.kalshi.com/trade-api/v2"
+        auth  = self._kalshi._client.kalshi_auth  # KalshiAuth from the SDK
 
         records: list[MarketRecord] = []
-        cursor = None
+        cursor: Optional[str] = None
         start_ts = _date_to_ts(start_date)
         end_ts   = _date_to_ts(end_date, end_of_day=True)
 
         while True:
-            resp = _retry(
-                self._kalshi._markets.get_markets,
-                series_ticker=series_ticker,
-                status="settled",
-                min_close_ts=start_ts,
-                max_close_ts=end_ts,
-                limit=200,
-                cursor=cursor,
-            )
-            page = resp.markets or []
-            for m in page:
-                parsed = parse_ticker(m.ticker or "")
+            params: dict = {
+                "series_ticker": series_ticker,
+                "status": "settled",
+                "min_close_ts": start_ts,
+                "max_close_ts": end_ts,
+                "limit": 200,
+            }
+            if cursor:
+                params["cursor"] = cursor
+
+            url = f"{_BASE}/markets"
+            headers = auth.create_auth_headers("GET", url)
+            headers["Content-Type"] = "application/json"
+
+            resp = self._session.get(url, params=params, headers=headers,
+                                     timeout=_REQUEST_TIMEOUT)
+            resp.raise_for_status()
+            data = resp.json()
+
+            for m in data.get("markets") or []:
+                ticker = m.get("ticker") or ""
+                parsed = parse_ticker(ticker)
                 if parsed is None:
                     continue
+                # Use last_price if available; fall back to yes_ask, then 50.
+                last_price = m.get("last_price") or m.get("yes_ask") or 50
                 records.append(MarketRecord(
-                    ticker=m.ticker or "",
+                    ticker=ticker,
                     city=parsed["city"],
                     date=parsed["date"],
                     bracket_low=parsed["bracket_low"],
                     bracket_high=parsed["bracket_high"],
-                    result=(m.result or "").lower(),
-                    last_price_yes=int(m.last_price or m.yes_ask or 50),
-                    close_time=str(m.close_time) if m.close_time else "",
+                    result=(m.get("result") or "").lower(),
+                    last_price_yes=int(last_price),
+                    close_time=str(m.get("close_time") or ""),
                 ))
-            cursor = resp.cursor
-            if not cursor or not page:
+
+            cursor = data.get("cursor")
+            if not cursor or not data.get("markets"):
                 break
 
         logger.info("_fetch_settled_markets: fetched %d records", len(records))

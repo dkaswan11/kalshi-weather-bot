@@ -44,7 +44,7 @@ from src.strategy.probability import BracketProbability
 # ---------------------------------------------------------------------------
 
 def _market(
-    ticker: str = "KXHIGH-CHI-20260715-70T75",
+    ticker: str = "KXHIGHCHI-26JUL15-B72.5",   # real Kalshi format: city=chicago, date=2026-07-15, bracket [72,73)
     yes_ask: int = 35,   # 35¢ → market says 35% chance YES wins
     no_ask: int = 65,    # 65¢ → market says 65% chance NO wins
     status: str = "active",
@@ -52,10 +52,10 @@ def _market(
     """Build a fake MarketInfo."""
     return MarketInfo(
         ticker=ticker,
-        event_ticker="KXHIGH-CHI-20260715",
-        series_ticker="KXHIGH",
+        event_ticker="KXHIGHCHI-26JUL15",
+        series_ticker="KXHIGHCHI",
         title="Chicago High Temp",
-        subtitle="70-75°F",
+        subtitle="72-73°F",
         status=status,
         yes_bid=yes_ask - 2,
         yes_ask=yes_ask,
@@ -65,11 +65,12 @@ def _market(
     )
 
 
-def _ensemble_all_in_bracket(low_f: float = 70.0, high_f: float = 75.0,
+def _ensemble_all_in_bracket(low_f: float = 72.0, high_f: float = 73.0,
                               n: int = 31) -> EnsembleForecast:
     """
     Ensemble where ALL members land in [low_f, high_f) — p_model ≈ 1.0.
     The market is at 35¢ (35%), so YES has massive edge → BUY_YES.
+    Bracket matches the default _market() bracket of B72.5 → [72, 73).
     """
     temp = (low_f + high_f) / 2  # e.g. 72.5
     timestamps = pd.date_range("2026-07-15 00:00", periods=24, freq="h", tz="UTC")
@@ -82,7 +83,7 @@ def _ensemble_all_in_bracket(low_f: float = 70.0, high_f: float = 75.0,
     )
 
 
-def _ensemble_all_outside_bracket(low_f: float = 70.0, high_f: float = 75.0,
+def _ensemble_all_outside_bracket(low_f: float = 72.0, high_f: float = 73.0,
                                   n: int = 31) -> EnsembleForecast:
     """
     Ensemble where NO members land in [low_f, high_f) — p_model ≈ 0.0.
@@ -164,7 +165,7 @@ def test_cycle_executes_trade_when_strong_edge(tmp_path):
     p_model ≈ 1.0, edge ≈ 61% → BUY_YES should be executed.
     """
     bot = _make_bot(tmp_path)
-    market = _market(ticker="KXHIGH-CHI-20260715-70T75", yes_ask=35)
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
 
     bot._client.get_markets.return_value = [market]
     bot._client.get_orderbook.return_value = Orderbook(
@@ -188,7 +189,7 @@ def test_cycle_balance_decreases_after_trade(tmp_path):
     initial_balance = bot._trader.balance_cents
 
     bot._client.get_markets.return_value = [
-        _market(ticker="KXHIGH-CHI-20260715-70T75", yes_ask=35)
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
     ]
     bot._client.get_orderbook.side_effect = Exception("orderbook unavailable")
 
@@ -202,7 +203,7 @@ def test_cycle_balance_decreases_after_trade(tmp_path):
 def test_cycle_trade_logged_with_correct_mode(tmp_path):
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
-        _market(ticker="KXHIGH-CHI-20260715-70T75", yes_ask=35)
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
@@ -226,10 +227,10 @@ def test_cycle_no_trade_when_no_edge(tmp_path):
     """
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
-        _market(ticker="KXHIGH-CHI-20260715-70T75", yes_ask=35, no_ask=65)
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35, no_ask=65)
     ]
     bot._client.get_orderbook.return_value = Orderbook(
-        ticker="KXHIGH-CHI-20260715-70T75", yes_levels=[], no_levels=[]
+        ticker="KXHIGHCHI-26JUL15-B72.5", yes_levels=[], no_levels=[]
     )
 
     # p_model ≈ 0.0 → YES edge very negative, NO needs 100% chance to have edge
@@ -247,7 +248,7 @@ def test_cycle_no_trade_when_model_matches_market(tmp_path):
     """
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
-        _market(ticker="KXHIGH-CHI-20260715-70T75", yes_ask=52, no_ask=50)
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=52, no_ask=50)
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
@@ -287,7 +288,7 @@ def test_cycle_skips_market_with_no_ask_prices(tmp_path):
     """A market without ask prices (illiquid) should be skipped."""
     bot = _make_bot(tmp_path)
     illiquid = MarketInfo(
-        ticker="KXHIGH-CHI-20260715-70T75",
+        ticker="KXHIGHCHI-26JUL15-B72.5",
         event_ticker="X", series_ticker="KXHIGH",
         title="X", subtitle="X", status="active",
         yes_bid=None, yes_ask=None, no_bid=None, no_ask=None,
@@ -309,13 +310,13 @@ def test_cycle_continues_when_ensemble_fetch_fails(tmp_path):
     """Ensemble failure for one market should not crash the full cycle."""
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
-        _market(ticker="KXHIGH-CHI-20260715-70T75"),
-        _market(ticker="KXHIGH-NYC-20260715-75T80", yes_ask=30, no_ask=70),
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5"),
+        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=30, no_ask=70),
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
-    ensemble_chi = _ensemble_all_in_bracket(70, 75)
-    ensemble_nyc = _ensemble_all_in_bracket(75, 80)
+    ensemble_chi = _ensemble_all_in_bracket(72, 73)   # matches B72.5 bracket [72, 73)
+    ensemble_nyc = _ensemble_all_in_bracket(77, 78)   # matches B77.5 bracket [77, 78)
 
     call_count = [0]
     def side_effect(*args, **kwargs):
@@ -337,7 +338,7 @@ def test_cycle_continues_when_metar_fetch_fails(tmp_path):
     """METAR batch failure should not abort the cycle."""
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
-        _market(ticker="KXHIGH-CHI-20260715-70T75", yes_ask=35)
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
@@ -381,8 +382,8 @@ def test_cycle_processes_multiple_markets_independently(tmp_path):
     """Each market is evaluated independently — CHI gets a trade, NYC does not."""
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
-        _market(ticker="KXHIGH-CHI-20260715-70T75", yes_ask=35),  # strong edge
-        _market(ticker="KXHIGH-NYC-20260715-75T80", yes_ask=52, no_ask=50),  # no edge
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),  # strong edge
+        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=52, no_ask=50),  # no edge
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
@@ -390,8 +391,8 @@ def test_cycle_processes_multiple_markets_independently(tmp_path):
         lat = args[0] if args else kwargs.get("lat")
         # CHI lat ≈ 41.98, NYC lat ≈ 40.64
         if lat and lat > 41:
-            return _ensemble_all_in_bracket(70, 75)   # CHI → big edge
-        return _half_in_bracket(75, 80)               # NYC → no edge
+            return _ensemble_all_in_bracket(72, 73)   # CHI → big edge (bracket [72,73))
+        return _half_in_bracket(77, 78)               # NYC → no edge (bracket [77,78))
 
     with patch("src.main.fetch_ensemble", side_effect=ensemble_side_effect), \
          patch("src.main.fetch_multiple_metars", return_value={}):
@@ -399,7 +400,7 @@ def test_cycle_processes_multiple_markets_independently(tmp_path):
 
     trades = bot._logger.get_all_trades()
     assert len(trades) == 1
-    assert trades[0].ticker == "KXHIGH-CHI-20260715-70T75"
+    assert trades[0].ticker == "KXHIGHCHI-26JUL15-B72.5"
 
 
 # ---------------------------------------------------------------------------
@@ -414,7 +415,7 @@ def test_cycle_respects_risk_manager_block(tmp_path):
     """
     bot = _make_bot(tmp_path, starting_balance=1)  # $0.01 — nothing to trade
     bot._client.get_markets.return_value = [
-        _market(ticker="KXHIGH-CHI-20260715-70T75", yes_ask=35)
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
@@ -441,7 +442,7 @@ def test_cycle_sets_halt_flag_on_drawdown(tmp_path):
 
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
-        _market(ticker="KXHIGH-CHI-20260715-70T75", yes_ask=35)
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
@@ -660,8 +661,8 @@ def test_halt_mid_cycle_stops_remaining_markets(tmp_path):
 
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
-        _market(ticker="KXHIGH-CHI-20260715-70T75", yes_ask=35),
-        _market(ticker="KXHIGH-NYC-20260715-75T80", yes_ask=35),
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),
+        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=35),
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 

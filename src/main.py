@@ -50,7 +50,7 @@ from typing import Optional
 import pytz
 
 from src.config import settings
-from src.backtest.data_loader import parse_ticker, CITY_CODE_MAP
+from src.backtest.data_loader import parse_ticker, CITY_CODE_MAP, ALL_WEATHER_SERIES
 from src.data.kalshi_client import KalshiClient, MarketInfo, Orderbook
 from src.data.weather_ensemble import fetch_ensemble, EnsembleForecast
 from src.data.metar_observer import fetch_multiple_metars, MetarObservation
@@ -107,7 +107,6 @@ CITY_TO_ICAO: dict[str, str] = {
 }
 
 _ET = pytz.timezone("America/New_York")
-_KXHIGH_SERIES = "KXHIGH"
 
 
 # ---------------------------------------------------------------------------
@@ -413,16 +412,36 @@ class TradingBot:
     # ------------------------------------------------------------------
 
     def _fetch_active_markets(self) -> list[MarketInfo]:
-        """Fetch all active KXHIGH markets from Kalshi."""
-        try:
-            return self._client.get_markets(
-                series_ticker=_KXHIGH_SERIES,
-                status="open",
-            )
-        except Exception as exc:
-            logger.error("_fetch_active_markets: failed — %s", exc)
-            send_error_alert(f"Failed to fetch active markets: {exc}")
-            return []
+        """
+        Fetch all open bracket markets across every city-specific series.
+
+        Kalshi weather markets live in city-specific series (KXHIGHCHI, KXHIGHTBOS,
+        etc.) — there is no single "KXHIGH" umbrella series. We fetch each city's
+        series independently and merge the results.
+
+        Only bracket (B-prefix) markets are kept; threshold (T-prefix) markets
+        are skipped because parse_ticker() returns None for them.
+        """
+        seen: set[str] = set()
+        all_markets: list[MarketInfo] = []
+        for series in ALL_WEATHER_SERIES:
+            try:
+                markets = self._client.get_markets(series_ticker=series, status="open")
+                for m in markets:
+                    # Skip unparseable tickers (threshold markets, unknown cities, etc.)
+                    if parse_ticker(m.ticker) is None:
+                        continue
+                    # Deduplicate — same ticker should never appear in two series,
+                    # but guard against mock/API quirks returning duplicates.
+                    if m.ticker not in seen:
+                        seen.add(m.ticker)
+                        all_markets.append(m)
+            except Exception as exc:
+                logger.warning("_fetch_active_markets: failed for %s — %s", series, exc)
+
+        if not all_markets:
+            send_error_alert("Failed to fetch any active weather markets across all series.")
+        return all_markets
 
     def _fetch_metars_for_markets(
         self,
