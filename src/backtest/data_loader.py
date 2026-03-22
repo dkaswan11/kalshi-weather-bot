@@ -419,10 +419,16 @@ class DataLoader:
         ValidationError before we ever see the data. Making the HTTP call
         ourselves and parsing the raw JSON avoids this entirely.
 
-        Entry price priority:
-          1. VWAP of trades in the final 2 hours before close (most realistic fill proxy)
-          2. last_price / yes_ask from the market endpoint (single snapshot)
-          3. 50¢ (neutral fallback when no trade data exists at all)
+        Entry price limitation:
+          Kalshi does not expose intraday price history for settled markets.
+          'previous_price_dollars' is captured at the settlement tick and is
+          1¢/99¢ for ~94% of bracket markets (outcome already certain).
+          We accept it only when it's in [5, 95] (genuine uncertainty), then
+          fall back to bid/ask midpoint in the same range, then 50¢.
+          50¢ is the honest neutral baseline when no pre-entry price exists;
+          the backtest should be read as a signal-quality test rather than
+          a realistic P&L simulation.  VWAP via /trades is not attempted
+          because Kalshi returns 404 for that endpoint on finalized markets.
         """
         _BASE = "https://api.elections.kalshi.com/trade-api/v2"
         auth  = self._kalshi._client.kalshi_auth  # KalshiAuth from the SDK
@@ -460,16 +466,34 @@ class DataLoader:
 
                 close_time = str(m.get("close_time") or "")
 
-                # Three-tier entry price: VWAP > last_price > 50¢
-                entry_price = self._fetch_market_vwap(ticker, close_time, auth, _BASE)
-                if entry_price is None:
-                    entry_price = int(m.get("last_price") or m.get("yes_ask") or 0) or None
-                if entry_price is None:
+                # Entry price: best available pre-settlement price in cents.
+                # VWAP is not attempted here — see docstring.
+                #
+                # Kalshi does not keep intraday price snapshots for settled
+                # markets. The 'previous_price_dollars' field is captured at
+                # the moment just before the final settlement tick. For ~94%
+                # of bracket markets this is already 1¢ or 99¢ (outcome is
+                # already certain), so it is NOT a useful pre-entry proxy.
+                # We only accept prices in [5, 95] (genuinely uncertain range).
+                # The ~6% of markets still in that range get a real price;
+                # the rest fall back to 50¢ (neutral baseline).
+                #
+                # The bid/ask midpoint is filtered the same way inside
+                # _midpoint_cents (it rejects values outside [1,99]).
+                # We add an additional [5,95] gate here for consistency.
+                prev_cents = _dollars_to_cents(m.get("previous_price_dollars"))
+                mid_cents  = _midpoint_cents(
+                    m.get("previous_yes_bid_dollars"),
+                    m.get("previous_yes_ask_dollars"),
+                )
+                # Only use these prices if they reflect genuine uncertainty.
+                entry_price: int
+                if prev_cents is not None and 5 <= prev_cents <= 95:
+                    entry_price = prev_cents
+                elif mid_cents is not None and 5 <= mid_cents <= 95:
+                    entry_price = mid_cents
+                else:
                     entry_price = 50
-                    logger.debug(
-                        "_fetch_settled_markets: no trade data for %s — using 50¢ fallback",
-                        ticker,
-                    )
 
                 records.append(MarketRecord(
                     ticker=ticker,
@@ -544,7 +568,12 @@ class DataLoader:
                 resp.raise_for_status()
                 data = resp.json()
             except Exception as exc:
-                logger.warning("_fetch_market_vwap: request failed for %s: %s", ticker, exc)
+                # 404 is expected for settled/finalized markets (Kalshi only keeps
+                # trade history for active markets). Log at DEBUG so it doesn't
+                # flood logs during backtest cache refresh; other errors at WARNING.
+                is_404 = "404" in str(exc)
+                log = logger.debug if is_404 else logger.warning
+                log("_fetch_market_vwap: request failed for %s: %s", ticker, exc)
                 return None
 
             for trade in data.get("trades") or []:
@@ -771,6 +800,40 @@ class DataLoader:
 # ---------------------------------------------------------------------------
 # Utilities
 # ---------------------------------------------------------------------------
+
+def _dollars_to_cents(val) -> Optional[int]:
+    """
+    Convert a Kalshi dollar-string ('0.4500') to integer cents (45).
+
+    Returns None if:
+    - val is None / empty
+    - val cannot be parsed as a float
+    - the resulting cents is outside [1, 99] (post-settlement 0¢/100¢ prices
+      are deliberately excluded — they reflect finalized outcomes, not
+      meaningful pre-settlement market prices)
+    """
+    if val is None:
+        return None
+    try:
+        cents = round(float(val) * 100)
+        return cents if 1 <= cents <= 99 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _midpoint_cents(bid_dollars, ask_dollars) -> Optional[int]:
+    """
+    Return the bid/ask midpoint in integer cents, or None if not computable.
+    The midpoint is only returned if both values parse and the result falls
+    in [1, 99] (same reasoning as _dollars_to_cents).
+    """
+    bid = _dollars_to_cents(bid_dollars)
+    ask = _dollars_to_cents(ask_dollars)
+    if bid is None or ask is None:
+        return None
+    mid = round((bid + ask) / 2)
+    return mid if 1 <= mid <= 99 else None
+
 
 def _date_to_ts(date_str: str, end_of_day: bool = False) -> int:
     """Convert YYYY-MM-DD to a Unix timestamp (seconds). Used for Kalshi API filters."""

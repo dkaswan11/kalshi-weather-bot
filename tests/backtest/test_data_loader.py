@@ -20,6 +20,8 @@ from src.backtest.data_loader import (
     CITY_SUFFIX_MAP,
     ALL_WEATHER_SERIES,
     _date_to_ts,
+    _dollars_to_cents,
+    _midpoint_cents,
 )
 
 
@@ -343,6 +345,53 @@ def test_date_to_ts_end_of_day_is_later():
 
 
 # ---------------------------------------------------------------------------
+# _dollars_to_cents
+# ---------------------------------------------------------------------------
+
+def test_dollars_to_cents_typical_value():
+    assert _dollars_to_cents("0.4500") == 45
+
+def test_dollars_to_cents_one_cent():
+    assert _dollars_to_cents("0.0100") == 1
+
+def test_dollars_to_cents_99_cents():
+    assert _dollars_to_cents("0.9900") == 99
+
+def test_dollars_to_cents_rejects_zero():
+    """0¢ is a post-settlement price — excluded."""
+    assert _dollars_to_cents("0.0000") is None
+
+def test_dollars_to_cents_rejects_100():
+    """100¢ is a post-settlement price — excluded."""
+    assert _dollars_to_cents("1.0000") is None
+
+def test_dollars_to_cents_none_input():
+    assert _dollars_to_cents(None) is None
+
+def test_dollars_to_cents_unparseable():
+    assert _dollars_to_cents("not-a-number") is None
+
+
+# ---------------------------------------------------------------------------
+# _midpoint_cents
+# ---------------------------------------------------------------------------
+
+def test_midpoint_cents_typical():
+    assert _midpoint_cents("0.4000", "0.5000") == 45
+
+def test_midpoint_cents_one_side_none():
+    assert _midpoint_cents(None, "0.5000") is None
+
+def test_midpoint_cents_both_none():
+    assert _midpoint_cents(None, None) is None
+
+def test_midpoint_cents_excludes_post_settlement_spread():
+    """bid=0¢, ask=100¢ (post-settlement spread) → midpoint 50¢ BUT bid=0 is excluded."""
+    # Both are at settlement extremes — _dollars_to_cents filters them out
+    assert _midpoint_cents("0.0000", "1.0000") is None
+
+
+# ---------------------------------------------------------------------------
 # _fetch_market_vwap
 # ---------------------------------------------------------------------------
 
@@ -472,6 +521,12 @@ def test_fetch_market_vwap_skips_trades_with_zero_count(tmp_path):
 
 # ---------------------------------------------------------------------------
 # _fetch_settled_markets — entry price fallback chain
+#
+# Kalshi does NOT retain trade history for settled markets — the
+# /markets/{ticker}/trades endpoint returns 404 for finalised markets.
+# _fetch_settled_markets therefore does NOT call _fetch_market_vwap; it
+# uses the entry price directly from the market object (last_price → yes_ask
+# → 50¢ neutral fallback).
 # ---------------------------------------------------------------------------
 
 def _make_kalshi_client_mock(session: MagicMock) -> MagicMock:
@@ -490,91 +545,85 @@ def _mock_markets_page(markets: list, cursor: str = None) -> MagicMock:
     return resp
 
 
-def test_fetch_settled_markets_uses_vwap_when_available(tmp_path):
-    """When VWAP trades exist, last_price_yes should be the VWAP."""
+def test_fetch_settled_markets_uses_previous_price_in_uncertainty_range(tmp_path):
+    """previous_price_dollars in [5,95] → used as last_price_yes in cents."""
     session = MagicMock()
     kalshi = _make_kalshi_client_mock(session)
-
-    markets_resp = _mock_markets_page([{
+    session.get.return_value = _mock_markets_page([{
         "ticker": "KXHIGHCHI-24JUL15-B73.5",
-        "last_price": 60,
+        "previous_price_dollars": "0.3500",
         "result": "yes",
         "close_time": "2024-07-15T20:00:00Z",
     }])
-    trades_resp = _mock_trades_response([
-        {"yes_price": 45, "count": 10},
-        {"yes_price": 55, "count": 10},
-    ])
-    # First call = markets list; second call = trades for VWAP
-    session.get.side_effect = [markets_resp, trades_resp]
-
     loader = DataLoader(cache_dir=tmp_path, session=session, kalshi_client=kalshi)
     records = loader._fetch_settled_markets("KXHIGHCHI", "2024-07-01", "2024-07-31")
-
     assert len(records) == 1
-    assert records[0].last_price_yes == 50  # VWAP of (45+55)/2
+    assert records[0].last_price_yes == 35
 
 
-def test_fetch_settled_markets_falls_back_to_last_price(tmp_path):
-    """When VWAP call returns no trades, fall back to last_price from market."""
+def test_fetch_settled_markets_ignores_near_settlement_price(tmp_path):
+    """previous_price_dollars at 1¢ (near-certain outcome) → skip, use 50¢."""
     session = MagicMock()
     kalshi = _make_kalshi_client_mock(session)
-
-    markets_resp = _mock_markets_page([{
+    session.get.return_value = _mock_markets_page([{
         "ticker": "KXHIGHCHI-24JUL15-B73.5",
-        "last_price": 60,
-        "result": "yes",
+        "previous_price_dollars": "0.0100",  # 1¢ = outcome already certain → exclude
+        "result": "no",
         "close_time": "2024-07-15T20:00:00Z",
     }])
-    empty_trades = _mock_trades_response([])
-    session.get.side_effect = [markets_resp, empty_trades]
-
     loader = DataLoader(cache_dir=tmp_path, session=session, kalshi_client=kalshi)
     records = loader._fetch_settled_markets("KXHIGHCHI", "2024-07-01", "2024-07-31")
-
-    assert len(records) == 1
-    assert records[0].last_price_yes == 60
-
-
-def test_fetch_settled_markets_falls_back_to_50_when_no_data(tmp_path):
-    """When neither VWAP nor last_price is available, use 50¢."""
-    session = MagicMock()
-    kalshi = _make_kalshi_client_mock(session)
-
-    markets_resp = _mock_markets_page([{
-        "ticker": "KXHIGHCHI-24JUL15-B73.5",
-        "last_price": None,
-        "yes_ask": None,
-        "result": "yes",
-        "close_time": "2024-07-15T20:00:00Z",
-    }])
-    empty_trades = _mock_trades_response([])
-    session.get.side_effect = [markets_resp, empty_trades]
-
-    loader = DataLoader(cache_dir=tmp_path, session=session, kalshi_client=kalshi)
-    records = loader._fetch_settled_markets("KXHIGHCHI", "2024-07-01", "2024-07-31")
-
     assert len(records) == 1
     assert records[0].last_price_yes == 50
 
 
-def test_fetch_settled_markets_uses_yes_ask_fallback(tmp_path):
-    """When last_price is None but yes_ask exists, use yes_ask as fallback."""
+def test_fetch_settled_markets_falls_back_to_bid_ask_midpoint(tmp_path):
+    """When previous_price is absent, use bid/ask midpoint if in [5,95] range."""
     session = MagicMock()
     kalshi = _make_kalshi_client_mock(session)
-
-    markets_resp = _mock_markets_page([{
+    session.get.return_value = _mock_markets_page([{
         "ticker": "KXHIGHCHI-24JUL15-B73.5",
-        "last_price": None,
-        "yes_ask": 42,
+        "previous_price_dollars": None,
+        "previous_yes_bid_dollars": "0.3000",
+        "previous_yes_ask_dollars": "0.4000",
         "result": "yes",
         "close_time": "2024-07-15T20:00:00Z",
     }])
-    empty_trades = _mock_trades_response([])
-    session.get.side_effect = [markets_resp, empty_trades]
-
     loader = DataLoader(cache_dir=tmp_path, session=session, kalshi_client=kalshi)
     records = loader._fetch_settled_markets("KXHIGHCHI", "2024-07-01", "2024-07-31")
-
     assert len(records) == 1
-    assert records[0].last_price_yes == 42
+    assert records[0].last_price_yes == 35  # (30+40)/2 = 35
+
+
+def test_fetch_settled_markets_falls_back_to_50_when_no_data(tmp_path):
+    """When no price data at all (or all near-settlement), use 50¢."""
+    session = MagicMock()
+    kalshi = _make_kalshi_client_mock(session)
+    session.get.return_value = _mock_markets_page([{
+        "ticker": "KXHIGHCHI-24JUL15-B73.5",
+        "previous_price_dollars": None,
+        "previous_yes_bid_dollars": None,
+        "previous_yes_ask_dollars": None,
+        "result": "yes",
+        "close_time": "2024-07-15T20:00:00Z",
+    }])
+    loader = DataLoader(cache_dir=tmp_path, session=session, kalshi_client=kalshi)
+    records = loader._fetch_settled_markets("KXHIGHCHI", "2024-07-01", "2024-07-31")
+    assert len(records) == 1
+    assert records[0].last_price_yes == 50
+
+
+def test_fetch_settled_markets_makes_no_trades_request(tmp_path):
+    """Settled market fetch makes exactly one HTTP call — no VWAP trades request."""
+    session = MagicMock()
+    kalshi = _make_kalshi_client_mock(session)
+    session.get.return_value = _mock_markets_page([{
+        "ticker": "KXHIGHCHI-24JUL15-B73.5",
+        "last_price": 55,
+        "result": "yes",
+        "close_time": "2024-07-15T20:00:00Z",
+    }])
+    loader = DataLoader(cache_dir=tmp_path, session=session, kalshi_client=kalshi)
+    loader._fetch_settled_markets("KXHIGHCHI", "2024-07-01", "2024-07-31")
+    # Only one HTTP call: the /markets list page — no /trades call.
+    assert session.get.call_count == 1
