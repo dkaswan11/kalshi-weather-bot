@@ -137,6 +137,13 @@ class TradingBot:
         self._halt = False          # set True by drawdown kill switch
         self._last_summary_date: Optional[date] = None
 
+        # Ensemble cache — keyed by (lat, lon), cleared at the start of each
+        # cycle. The ensemble only changes every 6–12 hours (GFS/ECMWF model
+        # runs), so every market for the same city returns identical data within
+        # one 5-minute cycle. Caching here cuts ~95% of Open-Meteo API calls
+        # and eliminates the main source of per-cycle latency.
+        self._ensemble_cache: dict[tuple[float, float], EnsembleForecast] = {}
+
     # ------------------------------------------------------------------
     # Public: start the loop
     # ------------------------------------------------------------------
@@ -182,6 +189,10 @@ class TradingBot:
     def _run_cycle(self) -> None:
         """One full scan: check settlements → fetch markets → process each one."""
         logger.info("TradingBot: starting cycle")
+
+        # Clear per-cycle ensemble cache so we re-fetch at most once per city
+        # per cycle, but never carry stale data across cycles.
+        self._ensemble_cache.clear()
 
         # Settle open positions first so exposure limits reflect closed trades
         # before we evaluate new ones.
@@ -266,12 +277,19 @@ class TradingBot:
             logger.warning("_process_market: no coords for city %r, skipping", city)
             return False
 
-        try:
-            forecast = fetch_ensemble(coords[0], coords[1])
-        except Exception as exc:
-            logger.warning("_process_market: ensemble fetch failed for %s — %s",
-                           market.ticker, exc)
-            return False
+        cache_key = (coords[0], coords[1])
+        if cache_key in self._ensemble_cache:
+            forecast = self._ensemble_cache[cache_key]
+            logger.debug("_process_market: ensemble cache hit for %s (%s)", city, cache_key)
+        else:
+            try:
+                forecast = fetch_ensemble(coords[0], coords[1])
+                self._ensemble_cache[cache_key] = forecast
+                logger.debug("_process_market: ensemble cache miss for %s — fetched", city)
+            except Exception as exc:
+                logger.warning("_process_market: ensemble fetch failed for %s — %s",
+                               market.ticker, exc)
+                return False
 
         if forecast.members_df.empty:
             logger.warning("_process_market: empty ensemble for %s", market.ticker)

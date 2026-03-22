@@ -925,3 +925,138 @@ def test_run_cycle_calls_check_settlements_before_market_fetch(tmp_path):
         bot._run_cycle()
 
     assert call_order.index("settlements") < call_order.index("fetch")
+
+
+# ---------------------------------------------------------------------------
+# Ensemble in-cycle caching
+# ---------------------------------------------------------------------------
+
+def test_ensemble_fetched_once_per_city_per_cycle(tmp_path):
+    """
+    Two bracket markets for the same city (same lat/lon) in one cycle
+    must result in only ONE call to fetch_ensemble — the second market
+    uses the cached EnsembleForecast.
+    """
+    bot = _make_bot(tmp_path)
+    # Two chicago markets with different brackets — same city/coords
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),
+        _market(ticker="KXHIGHCHI-26JUL15-B73.5", yes_ask=35),
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    fetch_call_count = [0]
+    def counting_fetch(lat, lon, *args, **kwargs):
+        fetch_call_count[0] += 1
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=counting_fetch), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    assert fetch_call_count[0] == 1, (
+        f"Expected 1 fetch for 2 chicago brackets, got {fetch_call_count[0]}"
+    )
+
+
+def test_ensemble_fetched_once_per_city_across_many_brackets(tmp_path):
+    """
+    Five bracket markets for chicago in one cycle → still only one fetch.
+    """
+    bot = _make_bot(tmp_path)
+    brackets = ["B70.5", "B71.5", "B72.5", "B73.5", "B74.5"]
+    bot._client.get_markets.return_value = [
+        _market(ticker=f"KXHIGHCHI-26JUL15-{b}", yes_ask=35) for b in brackets
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    fetch_call_count = [0]
+    def counting_fetch(lat, lon, *args, **kwargs):
+        fetch_call_count[0] += 1
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=counting_fetch), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    assert fetch_call_count[0] == 1
+
+
+def test_ensemble_fetched_separately_per_city(tmp_path):
+    """
+    Markets for two different cities (chicago and new_york) must each
+    trigger their own fetch_ensemble call (different coords = different key).
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),
+        _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=35),
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    fetched_coords = []
+    def recording_fetch(lat, lon, *args, **kwargs):
+        fetched_coords.append((lat, lon))
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=recording_fetch), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    assert len(fetched_coords) == 2
+    assert fetched_coords[0] != fetched_coords[1]
+
+
+def test_ensemble_cache_cleared_between_cycles(tmp_path):
+    """
+    Each new cycle must clear the cache so stale forecasts from the previous
+    cycle are never reused. Two cycles of a single-city market must result
+    in exactly two fetch_ensemble calls total (one per cycle).
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    fetch_call_count = [0]
+    def counting_fetch(lat, lon, *args, **kwargs):
+        fetch_call_count[0] += 1
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=counting_fetch), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+        bot._run_cycle()
+
+    assert fetch_call_count[0] == 2, (
+        f"Expected 2 fetches (one per cycle), got {fetch_call_count[0]}"
+    )
+
+
+def test_ensemble_cache_miss_on_api_error_does_not_cache(tmp_path):
+    """
+    A failed fetch must not be stored in the cache. The next market for
+    the same city in the same cycle should retry the fetch (not silently
+    skip using a cached failure).
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),
+        _market(ticker="KXHIGHCHI-26JUL15-B73.5", yes_ask=35),
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    call_count = [0]
+    def failing_then_succeeding(lat, lon, *args, **kwargs):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            raise RuntimeError("Open-Meteo timeout")
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=failing_then_succeeding), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()  # must not raise
+
+    # Both markets attempted their own fetch — failure must not be cached
+    assert call_count[0] == 2
