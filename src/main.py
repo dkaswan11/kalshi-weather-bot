@@ -65,7 +65,7 @@ from src.strategy.probability import bracket_probability, metar_updated_probabil
 from src.strategy.risk_manager import (
     check_trade, Portfolio, Position, TradeRequest, RiskDecision, CITY_COORDS,
 )
-from src.strategy.signals import generate_signal, Signal
+from src.strategy.signals import generate_signal, Signal, calculate_ev, calculate_ev_no
 
 logger = logging.getLogger(__name__)
 
@@ -253,6 +253,11 @@ class TradingBot:
         # Batch-fetch METARs for all unique cities in this cycle.
         metars = self._fetch_metars_for_markets(markets)
         logger.info("TradingBot: fetched %d METARs", len(metars))
+
+        # Check open positions for early-exit conditions before evaluating new ones.
+        # This also warms the ensemble cache for cities with open positions,
+        # so subsequent _process_market calls for the same cities are free.
+        self._check_exit_conditions(markets, metars)
 
         processed = skipped = errors = 0
         for market in markets:
@@ -538,6 +543,146 @@ class TradingBot:
                 "_check_settlements: recorded %d/%d outcomes",
                 settled, len(open_trades),
             )
+
+    def _check_exit_conditions(
+        self,
+        markets: list[MarketInfo],
+        metars: dict[str, MetarObservation],
+    ) -> None:
+        """
+        Check all open positions for early-exit conditions.
+
+        For each open trade, re-runs the probability model with the latest
+        ensemble and METAR data. If the current edge is worse than
+        -MIN_EDGE_THRESHOLD, sells the position at the current bid.
+
+        Why exit early? If the model now says the position has strong negative
+        EV, holding to expiry is worse in expectation than recovering whatever
+        the current bid offers. A 30¢ sell on a 40¢ loser saves 10¢ per
+        contract vs holding to zero.
+
+        Uses the cycle's ensemble cache — no extra API calls for cities
+        already evaluated this cycle.
+        """
+        open_trades = self._logger.get_open_trades(mode=self.mode)
+        if not open_trades:
+            return
+
+        market_by_ticker: dict[str, MarketInfo] = {m.ticker: m for m in markets}
+        exited = 0
+
+        for trade in open_trades:
+            try:
+                did_exit = self._evaluate_exit(trade, market_by_ticker, metars)
+                if did_exit:
+                    exited += 1
+            except Exception as exc:
+                logger.warning(
+                    "_check_exit_conditions: error on trade_id=%d %s — %s",
+                    trade.id, trade.ticker, exc,
+                )
+
+        if exited:
+            logger.info("_check_exit_conditions: exited %d position(s)", exited)
+
+    def _evaluate_exit(
+        self,
+        trade,                                     # TradeRecord
+        market_by_ticker: dict[str, MarketInfo],
+        metars: dict[str, MetarObservation],
+    ) -> bool:
+        """
+        Decide whether to exit one open position.
+
+        Returns True if an exit was triggered, False if the position is held.
+
+        Exit condition: re-evaluate EV using the current p_model (updated
+        ensemble + METAR) and current market ask price. If the edge is worse
+        than -MIN_EDGE_THRESHOLD, sell at the current bid.
+
+        This uses the same edge formula as entry (calculate_ev / calculate_ev_no)
+        so the exit threshold is symmetric with the entry threshold.
+        """
+        market = market_by_ticker.get(trade.ticker)
+        if market is None:
+            return False  # market not in active list this cycle — skip
+
+        parsed = parse_ticker(trade.ticker)
+        if parsed is None:
+            return False
+
+        city      = parsed["city"]
+        target_dt = parsed["date"]
+        low_f     = parsed["bracket_low"]
+        high_f    = parsed["bracket_high"]
+
+        coords = CITY_COORDS.get(city)
+        if coords is None:
+            return False
+
+        # Re-use the cycle's ensemble cache to avoid duplicate API calls.
+        cache_key = (coords[0], coords[1])
+        if cache_key in self._ensemble_cache:
+            forecast = self._ensemble_cache[cache_key]
+        else:
+            try:
+                forecast = fetch_ensemble(coords[0], coords[1])
+                self._ensemble_cache[cache_key] = forecast
+            except Exception as exc:
+                logger.warning(
+                    "_evaluate_exit: ensemble fetch failed for %s — %s",
+                    trade.ticker, exc,
+                )
+                return False
+
+        if forecast.members_df.empty:
+            return False
+
+        bp = bracket_probability(forecast.members_df, low_f, high_f,
+                                 target_date=target_dt)
+        p_model = bp.p
+
+        icao = CITY_TO_ICAO.get(city)
+        obs: Optional[MetarObservation] = metars.get(icao) if icao else None
+        if obs is not None:
+            p_model = metar_updated_probability(
+                bp.member_highs, obs.temp_f, low_f, high_f
+            )
+
+        side = trade.side.upper()
+
+        # Calculate current edge with updated p_model and current market prices.
+        if side == "YES":
+            if market.yes_ask is None or market.yes_bid is None:
+                return False
+            ev       = calculate_ev(p_model, market.yes_ask)
+            sell_bid = market.yes_bid
+        else:
+            if market.no_ask is None or market.no_bid is None:
+                return False
+            ev       = calculate_ev_no(p_model, market.no_ask)
+            sell_bid = market.no_bid
+
+        if ev.edge >= -settings.MIN_EDGE_THRESHOLD:
+            logger.debug(
+                "_evaluate_exit: %s %s edge=%.3f ≥ -%.3f — holding",
+                trade.ticker, side, ev.edge, settings.MIN_EDGE_THRESHOLD,
+            )
+            return False
+
+        # Edge is worse than -threshold → exit the position.
+        logger.info(
+            "_evaluate_exit: %s %s p_model=%.3f edge=%.3f < -%.3f → EXIT at %d¢",
+            trade.ticker, side, p_model, ev.edge, settings.MIN_EDGE_THRESHOLD, sell_bid,
+        )
+
+        sell = self._trader.sell_position(trade.id, sell_bid)
+        send_error_alert(
+            f"EARLY EXIT [{self.mode.upper()}] {trade.ticker} {side} "
+            f"{sell.quantity}×{sell_bid}¢ | P&L={sell.pnl_cents:+.0f}¢ | "
+            f"edge={ev.edge:.3f}"
+        )
+        return True
 
     def _fetch_active_markets(self) -> list[MarketInfo]:
         """

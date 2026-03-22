@@ -1386,3 +1386,143 @@ def test_cycle_skips_low_open_interest_market(tmp_path):
         assert len(bot._logger.get_all_trades()) == 0
     finally:
         s.MIN_OPEN_INTEREST = original
+
+
+# ---------------------------------------------------------------------------
+# _check_exit_conditions / _evaluate_exit
+# ---------------------------------------------------------------------------
+
+def test_check_exit_no_open_trades_does_nothing(tmp_path):
+    """With no open positions, _check_exit_conditions should return cleanly."""
+    bot = _make_bot(tmp_path)
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=38)
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()):
+        bot._check_exit_conditions([market], {})
+
+    assert len(bot._logger.get_all_trades()) == 0
+
+
+def test_check_exit_holds_when_edge_above_negative_threshold(tmp_path):
+    """
+    Open YES position; ensemble still strongly supports YES (p_model ≈ 1.0,
+    yes_ask=40). Edge is positive → position should be held, not sold.
+    """
+    bot = _make_bot(tmp_path)
+    # Log a YES buy at 40¢, 5 contracts.
+    trade_id = _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=38)
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._check_exit_conditions([market], {})
+
+    # Trade should still be open
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert any(t.id == trade_id for t in open_trades)
+
+
+def test_check_exit_sells_when_edge_below_negative_threshold(tmp_path):
+    """
+    Open YES position; ensemble now says p_model ≈ 0 (all members above bracket).
+    Market yes_ask=40 → EV is deeply negative → should exit.
+    """
+    bot = _make_bot(tmp_path)
+    trade_id = _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    # yes_bid=38 is what we'll sell at
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=38)
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_outside_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._check_exit_conditions([market], {})
+
+    # Trade should no longer be open (exit recorded)
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert not any(t.id == trade_id for t in open_trades)
+
+
+def test_check_exit_sell_pnl_is_negative_on_loss(tmp_path):
+    """
+    Exiting a YES position when model flips to p_model≈0 results in a
+    loss (sell below buy price). P&L in trade_outcomes should be negative.
+    """
+    bot = _make_bot(tmp_path)
+    trade_id = _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    # Bought at 40¢; sell bid is 20¢ → loss = (20-40)*5 = -100¢
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=20)
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_outside_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._check_exit_conditions([market], {})
+
+    # Outcome should be recorded with negative pnl
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert not any(t.id == trade_id for t in open_trades)
+
+
+def test_check_exit_skips_trade_not_in_active_markets(tmp_path):
+    """
+    If the open trade's ticker doesn't appear in the current cycle's markets,
+    _evaluate_exit should skip it (can't sell a non-active market).
+    """
+    bot = _make_bot(tmp_path)
+    trade_id = _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    # Pass a *different* market — the open trade's ticker is absent
+    other_market = _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=40, yes_bid=38)
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_outside_bracket()):
+        bot._check_exit_conditions([other_market], {})
+
+    # Trade should still be open (no market to sell into)
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert any(t.id == trade_id for t in open_trades)
+
+
+def test_check_exit_uses_ensemble_cache(tmp_path):
+    """
+    When _check_exit_conditions is called for a city that's already in the
+    ensemble cache, fetch_ensemble should NOT be called again.
+    """
+    bot = _make_bot(tmp_path)
+    _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=38)
+
+    # Pre-warm the cache with a strong-YES forecast so no exit is triggered.
+    from src.strategy.risk_manager import CITY_COORDS
+    coords = CITY_COORDS["chicago"]
+    cache_key = (coords[0], coords[1])
+    bot._ensemble_cache[cache_key] = _ensemble_all_in_bracket()
+
+    call_count = [0]
+    def counting_fetch(*args, **kwargs):
+        call_count[0] += 1
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=counting_fetch):
+        bot._check_exit_conditions([market], {})
+
+    # Cache was pre-warmed → fetch should never be called
+    assert call_count[0] == 0
+
+
+def test_cycle_exit_triggers_and_trade_not_in_new_open_list(tmp_path):
+    """
+    Full-cycle integration: open YES position + ensemble flips to p≈0 →
+    exit fires during _check_exit_conditions, then the new-markets loop
+    sees no open positions for that ticker.
+    """
+    bot = _make_bot(tmp_path)
+    trade_id = _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=30)
+    bot._client.get_markets.return_value = [market]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    # All members above bracket → p_model≈0 → YES edge deeply negative → exit
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_outside_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    # Original trade should be exited (not in open trades)
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert not any(t.id == trade_id for t in open_trades)

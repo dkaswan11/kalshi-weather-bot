@@ -336,3 +336,66 @@ class KalshiClient:
             ticker, side, quantity, price_cents, order.order_id,
         )
         return order.order_id
+
+    def create_sell_order(
+        self,
+        ticker: str,
+        side: str,
+        price_cents: int,
+        quantity: int,
+    ) -> str:
+        """
+        Place a limit sell order for an existing position.
+
+        Used by the early-exit logic to close a position before expiry.
+        We sell at the current bid (best price we can get immediately).
+
+        Args:
+            ticker:      Market ticker (e.g. 'KXHIGH-CHI-20240715-73').
+            side:        'YES' or 'NO' — the side we originally bought.
+            price_cents: Limit sell price (the current bid for our side).
+            quantity:    Number of contracts to sell.
+
+        Returns:
+            order_id: Kalshi UUID string for the sell order.
+
+        Raises:
+            ValueError:   if side is not 'YES' or 'NO'.
+            RuntimeError: if the API response has no order_id.
+        """
+        if side not in ("YES", "NO"):
+            raise ValueError(
+                f"create_sell_order: invalid side {side!r}. Must be 'YES' or 'NO'."
+            )
+
+        import kalshi_python
+        if side == "YES":
+            request = kalshi_python.CreateOrderRequest(
+                ticker=ticker,
+                action="sell",
+                type="limit",
+                count=quantity,
+                yes_price=price_cents,
+            )
+        else:
+            request = kalshi_python.CreateOrderRequest(
+                ticker=ticker,
+                action="sell",
+                type="limit",
+                count=quantity,
+                no_price=price_cents,
+            )
+
+        response = _retry(self._portfolio.create_order, request)
+        order = response.order
+        if not order or not order.order_id:
+            raise RuntimeError(
+                f"create_sell_order: API returned no order_id for {ticker} {side} "
+                f"{quantity}×{price_cents}¢."
+            )
+
+        logger.info(
+            "create_sell_order: placed SELL %s %s %d×%d¢ → order_id=%s",
+            ticker, side, quantity, price_cents, order.order_id,
+        )
+        return order.order_id
