@@ -44,9 +44,10 @@ class BracketProbability:
 
     p: probability that the daily high falls in [low_f, high_f). Range [0, 1].
     n_members: total ensemble members used in the calculation.
-    n_in_bracket: how many members landed in the bracket.
+    n_in_bracket: how many members landed in the bracket (raw count, always set).
     member_highs: the daily maximum temperature for each member (°F).
     low_f, high_f: the bracket bounds used.
+    kde_used: True if p came from KDE integration, False if raw member counting.
     """
     p: float
     n_members: int
@@ -54,6 +55,7 @@ class BracketProbability:
     low_f: float
     high_f: float
     member_highs: list[float] = field(default_factory=list)
+    kde_used: bool = False
 
     @property
     def mean_high(self) -> float:
@@ -67,6 +69,81 @@ class BracketProbability:
 
 
 # ---------------------------------------------------------------------------
+# KDE helper (private)
+# ---------------------------------------------------------------------------
+
+def _kde_bracket_probability(
+    member_highs: np.ndarray,
+    low_f: float,
+    high_f: float,
+) -> Optional[float]:
+    """
+    Estimate P(X ∈ [low_f, high_f)) by integrating a Gaussian KDE over the
+    distribution of ensemble member daily highs.
+
+    WHY KDE?
+    --------
+    Raw member counting has resolution 1/N: with 31 GFS members, the smallest
+    non-zero probability step is ~3.2%; with 82 members it's ~1.2%. If the true
+    probability sits between two steps (e.g. 12.5%), the nearest options are 12.9%
+    or 9.7% — a potential 3% miscalculation that directly inflates or deflates
+    the perceived edge.
+
+    KDE fits a smooth probability density function over the member highs and
+    integrates it over the bracket, returning any value in [0, 1]. On a 1°F-wide
+    Kalshi bracket (the common case), this substantially reduces discretisation
+    error for modest ensemble sizes.
+
+    BANDWIDTH
+    ---------
+    Uses Scott's rule (the gaussian_kde default): h = n^(-1/5) * std.
+    For typical 30-80 member ensembles with a temperature spread of 3-8°F, this
+    gives bandwidths of roughly 0.5-2°F — well-matched to 1°F-wide brackets.
+
+    FALLBACK CONDITIONS (returns None → caller uses raw counting)
+    -------------------------------------------------------------
+    - Fewer than 2 members — gaussian_kde requires at least 2 points.
+    - Zero variance — all members identical; bandwidth collapses and raw counting
+      already gives the exact answer (p = 1.0 or p = 0.0).
+    - Any exception (scipy import error, numerical instability, etc.).
+
+    INFINITE BOUNDS
+    ---------------
+    scipy's integrate_box_1d expects finite numbers. Infinite bounds are replaced
+    with values far enough from the data that essentially all KDE mass is captured:
+    max(6σ, 30°F) beyond the min/max member high.
+    """
+    try:
+        from scipy.stats import gaussian_kde
+    except ImportError:
+        return None
+
+    n = len(member_highs)
+    if n < 2:
+        return None
+    if float(np.std(member_highs)) == 0.0:
+        # All members predict the same high — raw counting gives the exact answer.
+        return None
+
+    try:
+        kde = gaussian_kde(member_highs)
+
+        # Build practical infinite-bound substitutes: 6σ (or at least 30°F) margin.
+        std    = float(np.std(member_highs))
+        margin = max(6.0 * std, 30.0)
+        safe_low  = float(low_f)  if np.isfinite(low_f)  else float(member_highs.min()) - margin
+        safe_high = float(high_f) if np.isfinite(high_f) else float(member_highs.max()) + margin
+
+        p = float(kde.integrate_box_1d(safe_low, safe_high))
+
+        # Clamp to [0, 1]: numerical integration can produce tiny values just
+        # outside this range due to floating-point accumulation in the quadrature.
+        return max(0.0, min(1.0, p))
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -75,6 +152,7 @@ def bracket_probability(
     low_f: float,
     high_f: float,
     target_date: Optional[str] = None,
+    use_kde: bool = True,
 ) -> BracketProbability:
     """
     Compute P(daily high ∈ [low_f, high_f)) from an ensemble forecast DataFrame.
@@ -87,9 +165,13 @@ def bracket_probability(
         high_f: Upper bound, exclusive. Use float('inf') for open upper bound.
         target_date: ISO date string "YYYY-MM-DD" to filter to a specific day.
                      If None, uses all rows (the full forecast window).
+        use_kde: If True (default), try KDE smoothing before falling back to raw
+                 member counting. Pass False to force exact member counting (useful
+                 in tests that verify the raw counting logic).
 
     Returns:
         BracketProbability with probability and supporting statistics.
+        result.kde_used indicates whether KDE or raw counting was used.
 
     Raises:
         ValueError: if members_df is empty or has no numeric columns.
@@ -118,15 +200,30 @@ def bracket_probability(
     if n_members == 0:
         raise ValueError("No ensemble members found in DataFrame columns.")
 
-    # Count members whose daily high falls in [low_f, high_f)
-    in_bracket = (member_highs >= low_f) & (member_highs < high_f)
+    # Raw count: always computed — used for n_in_bracket field and as fallback.
+    in_bracket   = (member_highs >= low_f) & (member_highs < high_f)
     n_in_bracket = int(in_bracket.sum())
-    p = n_in_bracket / n_members
+    p_raw        = n_in_bracket / n_members
+
+    # KDE smoothing: fit a continuous density over member highs and integrate
+    # it over the bracket. Falls back silently to raw counting if it fails.
+    kde_used = False
+    if use_kde:
+        p_kde = _kde_bracket_probability(member_highs.values.astype(float), low_f, high_f)
+        if p_kde is not None:
+            p = p_kde
+            kde_used = True
+        else:
+            p = p_raw
+    else:
+        p = p_raw
 
     logger.debug(
-        "bracket_probability [%.1f, %.1f): %.3f (%d/%d members), "
+        "bracket_probability [%.1f, %.1f): %.3f (%s, %d/%d members), "
         "mean_high=%.1f°F, std=%.1f°F",
-        low_f, high_f, p, n_in_bracket, n_members,
+        low_f, high_f, p,
+        "KDE" if kde_used else "raw",
+        n_in_bracket, n_members,
         member_highs.mean(), member_highs.std(),
     )
 
@@ -137,6 +234,7 @@ def bracket_probability(
         low_f=low_f,
         high_f=high_f,
         member_highs=member_highs.tolist(),
+        kde_used=kde_used,
     )
 
 

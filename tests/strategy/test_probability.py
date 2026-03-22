@@ -12,6 +12,7 @@ from src.strategy.probability import (
     bracket_distribution,
     metar_updated_probability,
     BracketProbability,
+    _kde_bracket_probability,
 )
 
 
@@ -37,28 +38,28 @@ def _make_df(member_highs: dict[str, float], date: str = "2024-07-15") -> pd.Dat
 # ---------------------------------------------------------------------------
 
 def test_all_members_in_bracket():
-    """P = 1.0 when all members land in the bracket."""
+    """P = 1.0 when all members land in the bracket (raw counting)."""
     df = _make_df({"m1": 72.0, "m2": 73.0, "m3": 71.5})
-    result = bracket_probability(df, low_f=70.0, high_f=75.0)
+    result = bracket_probability(df, low_f=70.0, high_f=75.0, use_kde=False)
     assert result.p == 1.0
     assert result.n_in_bracket == 3
     assert result.n_members == 3
 
 
 def test_no_members_in_bracket():
-    """P = 0.0 when no members land in the bracket."""
+    """P = 0.0 when no members land in the bracket (raw counting)."""
     df = _make_df({"m1": 80.0, "m2": 82.0, "m3": 85.0})
-    result = bracket_probability(df, low_f=70.0, high_f=75.0)
+    result = bracket_probability(df, low_f=70.0, high_f=75.0, use_kde=False)
     assert result.p == 0.0
     assert result.n_in_bracket == 0
 
 
 def test_partial_bracket_probability():
-    """P = 6/10 when 6 of 10 members land in the bracket."""
+    """P = 6/10 when 6 of 10 members land in the bracket (raw counting)."""
     members = {f"m{i}": 72.0 for i in range(6)}          # 6 in bracket [70, 75)
     members.update({f"m{i+6}": 80.0 for i in range(4)})  # 4 outside
     df = _make_df(members)
-    result = bracket_probability(df, low_f=70.0, high_f=75.0)
+    result = bracket_probability(df, low_f=70.0, high_f=75.0, use_kde=False)
     assert result.p == pytest.approx(0.6)
     assert result.n_in_bracket == 6
 
@@ -283,3 +284,128 @@ def test_metar_update_is_monotone_with_rising_observation():
     assert p_60 == pytest.approx(1 / 6)
     assert p_70 == pytest.approx(1 / 5)
     assert p_74 == 0.0
+
+
+# ---------------------------------------------------------------------------
+# _kde_bracket_probability — unit tests for the KDE helper
+# ---------------------------------------------------------------------------
+
+def _highs(values: list[float]) -> np.ndarray:
+    return np.array(values, dtype=float)
+
+
+def test_kde_returns_float_in_0_1():
+    """KDE result is always in [0, 1]."""
+    highs = _highs([70.0, 71.0, 72.0, 73.0, 74.0, 75.0])
+    p = _kde_bracket_probability(highs, 71.0, 74.0)
+    assert p is not None
+    assert 0.0 <= p <= 1.0
+
+
+def test_kde_members_clustered_in_bracket_gives_high_probability():
+    """
+    31 members tightly clustered at 72.5°F inside bracket [70, 75).
+    KDE should give a probability close to 1.0 — essentially all the
+    fitted density mass lies well within the bracket.
+    """
+    highs = _highs([72.5 + i * 0.05 for i in range(31)])  # spread ~1.5°F
+    p = _kde_bracket_probability(highs, 70.0, 75.0)
+    assert p is not None
+    assert p >= 0.90
+
+
+def test_kde_members_far_from_bracket_gives_low_probability():
+    """
+    31 members at ~85°F, bracket is [70, 75). Almost zero KDE mass in bracket.
+    """
+    highs = _highs([84.5 + i * 0.05 for i in range(31)])
+    p = _kde_bracket_probability(highs, 70.0, 75.0)
+    assert p is not None
+    assert p <= 0.05
+
+
+def test_kde_falls_back_on_single_member():
+    """KDE requires at least 2 members — returns None for 1 member."""
+    p = _kde_bracket_probability(_highs([72.0]), 70.0, 75.0)
+    assert p is None
+
+
+def test_kde_falls_back_on_empty_array():
+    """KDE returns None for empty array (fewer than 2 members)."""
+    p = _kde_bracket_probability(_highs([]), 70.0, 75.0)
+    assert p is None
+
+
+def test_kde_falls_back_on_zero_variance():
+    """All identical members → zero std → KDE returns None, use raw counting."""
+    highs = _highs([72.0] * 31)
+    p = _kde_bracket_probability(highs, 70.0, 75.0)
+    assert p is None
+
+
+def test_kde_handles_open_upper_bound():
+    """bracket_probability with high_f=inf uses large finite substitute."""
+    highs = _highs([80.0 + i * 0.5 for i in range(20)])
+    p = _kde_bracket_probability(highs, 79.0, float("inf"))
+    assert p is not None
+    assert p >= 0.90  # most members are above 79°F
+
+
+def test_kde_handles_open_lower_bound():
+    """bracket_probability with low_f=-inf uses large finite substitute."""
+    highs = _highs([65.0 + i * 0.5 for i in range(20)])
+    p = _kde_bracket_probability(highs, float("-inf"), 80.0)
+    assert p is not None
+    assert p >= 0.90  # all members are below 75°F, well within (-inf, 80)
+
+
+def test_kde_close_to_raw_for_unimodal_realistic_ensemble():
+    """
+    For a realistic unimodal ensemble (30 members, std ~3°F), the KDE probability
+    should be close to the raw member count — within 10 percentage points.
+
+    This is the key property: KDE smooths the estimate but doesn't move it far
+    from the empirical fraction.
+    """
+    rng = np.random.default_rng(42)
+    # 30 members, mean 73°F, std 3°F — half expected in [70, 75)
+    highs_raw = rng.normal(73.0, 3.0, 30)
+    highs = _highs(highs_raw.tolist())
+    df = _make_df({f"m{i}": float(v) for i, v in enumerate(highs_raw)})
+
+    result_raw = bracket_probability(df, 70.0, 75.0, use_kde=False)
+    result_kde = bracket_probability(df, 70.0, 75.0, use_kde=True)
+
+    assert result_kde.kde_used is True
+    # KDE and raw estimates should be close
+    assert abs(result_kde.p - result_raw.p) <= 0.10
+
+
+def test_kde_flag_is_false_when_use_kde_false():
+    """kde_used should be False when use_kde=False is passed."""
+    df = _make_df({"m1": 72.0, "m2": 73.0, "m3": 71.5})
+    result = bracket_probability(df, 70.0, 75.0, use_kde=False)
+    assert result.kde_used is False
+
+
+def test_kde_flag_is_true_when_kde_succeeds():
+    """kde_used should be True when KDE runs successfully."""
+    # Need enough distinct members for KDE to succeed (≥2, nonzero variance)
+    df = _make_df({"m1": 72.0, "m2": 73.0, "m3": 71.5})
+    result = bracket_probability(df, 70.0, 75.0, use_kde=True)
+    assert result.kde_used is True
+
+
+def test_kde_n_in_bracket_is_always_raw_count():
+    """
+    n_in_bracket in the result is always the raw discrete count,
+    regardless of whether KDE was used. This is the 'ground truth' member count
+    that callers (like the METAR updater) depend on.
+    """
+    members = {f"m{i}": 72.0 for i in range(6)}
+    members.update({f"m{i+6}": 80.0 for i in range(4)})
+    df = _make_df(members)
+    result = bracket_probability(df, 70.0, 75.0, use_kde=True)
+    # Raw count is always exactly 6/10, regardless of KDE p value
+    assert result.n_in_bracket == 6
+    assert result.n_members == 10

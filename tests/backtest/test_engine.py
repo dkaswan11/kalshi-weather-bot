@@ -206,11 +206,15 @@ def test_engine_generates_trades_for_edgy_signals():
 def test_engine_no_trades_below_threshold():
     """
     When model probability ≈ market price, edge is near zero → HOLD.
-    Use p_model ≈ 0.50, market at 50¢ → edge ≈ -fee → no trades.
+
+    KDE note: bimodal ensemble [72°F × 16, 80°F × 15] gives raw count
+    p_model = 16/31 ≈ 0.516, but KDE smooths across the 8°F gap and
+    integrates only ~40% of the continuous density inside [70, 75).
+    The market price is set to match the KDE estimate (40¢ YES) so
+    neither YES nor NO has edge above 8% → no trades.
     """
-    # Ensemble: half members in bracket, half out → p_model ≈ 0.50
-    members = [72.0] * 16 + [80.0] * 15   # 16/31 in bracket ≈ 0.516
-    rows = _make_dataset(80, result="yes", last_price_yes=52, ensemble_members=members)
+    members = [72.0] * 16 + [80.0] * 15
+    rows = _make_dataset(80, result="yes", last_price_yes=40, ensemble_members=members)
     engine = BacktestEngine(window_days=60, min_edge_threshold=0.08,
                             starting_bankroll_cents=50_000)
     summary = engine.run(rows)
