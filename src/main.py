@@ -60,7 +60,7 @@ from src.execution.trade_logger import TradeLogger
 from src.monitoring.telegram_alerts import (
     send_trade_alert, send_daily_summary, send_error_alert,
 )
-from src.strategy.position_sizer import compute_bet_size
+from src.strategy.position_sizer import compute_bet_size, SizingResult
 from src.strategy.probability import bracket_probability, metar_updated_probability
 from src.strategy.risk_manager import (
     check_trade, Portfolio, Position, TradeRequest, RiskDecision, CITY_COORDS,
@@ -212,6 +212,60 @@ def _is_liquid(market: MarketInfo) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Correlation filter — one bracket per city per day
+# ---------------------------------------------------------------------------
+
+from dataclasses import dataclass as _dataclass
+
+@_dataclass
+class TradeCandidate:
+    """
+    A market that passed signal generation and risk checks, pending execution.
+
+    Separating evaluation from execution lets us apply the correlation filter:
+    collect all candidates for the cycle, keep only the highest-edge bracket
+    per (city, settlement_date), then execute that shortlist.
+
+    Why one bracket per city per day?  Multiple brackets for the same city on
+    the same settlement date resolve against the same observed temperature —
+    they are perfectly correlated.  Treating them independently overstates
+    diversification and concentrates real risk on a single weather outcome.
+    """
+    market:       "MarketInfo"
+    city:         str
+    target_dt:    str           # 'YYYY-MM-DD' settlement date
+    trade_signal: "TradeSignal"
+    sizing:       "SizingResult"
+    p_model:      float
+    edge:         float
+
+
+def _best_per_city_date(candidates: list[TradeCandidate]) -> list[TradeCandidate]:
+    """
+    From a list of trade candidates, keep only the highest-edge bracket per
+    (city, settlement_date) pair.
+
+    Mirrors the same filter in BacktestEngine._simulate_test_period() so
+    live and backtest behaviour are consistent.
+    """
+    best: dict[tuple[str, str], TradeCandidate] = {}
+    for c in candidates:
+        key = (c.city, c.target_dt)
+        if key not in best or c.edge > best[key].edge:
+            best[key] = c
+
+    kept    = list(best.values())
+    dropped = len(candidates) - len(kept)
+    if dropped:
+        logger.info(
+            "_best_per_city_date: kept %d/%d candidates "
+            "(%d correlated bracket(s) dropped)",
+            len(kept), len(candidates), dropped,
+        )
+    return kept
+
+
+# ---------------------------------------------------------------------------
 # TradingBot — encapsulates state and per-cycle logic
 # ---------------------------------------------------------------------------
 
@@ -327,48 +381,78 @@ class TradingBot:
         # so subsequent _process_market calls for the same cities are free.
         self._check_exit_conditions(markets, metars)
 
-        processed = skipped = errors = 0
+        # Phase 1 — evaluate every market, collect trade candidates.
+        candidates: list[TradeCandidate] = []
+        skipped = eval_errors = 0
         for market in markets:
-            # A previous market may have triggered the drawdown kill switch.
-            # Stop processing remaining markets in this cycle immediately.
             if self._halt:
                 logger.critical(
                     "TradingBot: HALT triggered mid-cycle — skipping remaining markets."
                 )
                 break
-
             try:
-                acted = self._process_market(market, metars)
-                if acted:
-                    processed += 1
+                candidate = self._evaluate_market(market, metars)
+                if candidate is not None:
+                    candidates.append(candidate)
                 else:
                     skipped += 1
             except Exception as exc:
                 logger.warning(
-                    "TradingBot: error processing %s — %s", market.ticker, exc,
+                    "TradingBot: error evaluating %s — %s", market.ticker, exc,
                     exc_info=True,
                 )
-                errors += 1
+                eval_errors += 1
+
+        # Phase 2 — correlation filter: one bracket per city per settlement date.
+        to_execute = _best_per_city_date(candidates)
+
+        # Phase 3 — execute the shortlist.
+        executed = exec_errors = 0
+        for candidate in to_execute:
+            if self._halt:
+                logger.critical(
+                    "TradingBot: HALT triggered mid-execution — stopping."
+                )
+                break
+            try:
+                self._execute_candidate(candidate)
+                executed += 1
+            except Exception as exc:
+                logger.error(
+                    "TradingBot: error executing %s — %s",
+                    candidate.market.ticker, exc, exc_info=True,
+                )
+                send_error_alert(
+                    f"Execution failed for {candidate.market.ticker}: {exc}"
+                )
+                exec_errors += 1
 
         logger.info(
-            "TradingBot: cycle done — %d executed, %d skipped/HOLD, %d errors",
-            processed, skipped, errors,
+            "TradingBot: cycle done — %d evaluated, %d→%d executed "
+            "(%d correlation-filtered), %d skipped/HOLD, %d errors",
+            len(markets), len(candidates), executed,
+            len(candidates) - len(to_execute), skipped,
+            eval_errors + exec_errors,
         )
 
-    def _process_market(
+    def _evaluate_market(
         self,
         market: MarketInfo,
         metars: dict[str, MetarObservation],
-    ) -> bool:
+    ) -> Optional[TradeCandidate]:
         """
-        Run the full pipeline for one market.
+        Run the evaluation pipeline for one market.
 
-        Returns True if a trade was executed, False for HOLD/skipped/rejected.
+        Returns a TradeCandidate if the market passes signal generation and
+        risk checks, or None for HOLD / skipped / rejected.
+
+        Does NOT execute — execution happens after the correlation filter
+        (_best_per_city_date) has been applied across all candidates.
         """
         parsed = parse_ticker(market.ticker)
         if parsed is None:
-            logger.debug("_process_market: can't parse %s, skipping", market.ticker)
-            return False
+            logger.debug("_evaluate_market: can't parse %s, skipping", market.ticker)
+            return None
 
         city      = parsed["city"]
         target_dt = parsed["date"]       # 'YYYY-MM-DD'
@@ -379,16 +463,16 @@ class TradingBot:
         yes_ask = market.yes_ask
         no_ask  = market.no_ask
         if yes_ask is None or no_ask is None:
-            logger.debug("_process_market: %s has no ask prices, skipping", market.ticker)
-            return False
+            logger.debug("_evaluate_market: %s has no ask prices, skipping", market.ticker)
+            return None
 
         # Liquidity filter — skip wide-spread or thin-volume markets.
         if not _is_liquid(market):
             logger.info(
-                "_process_market: %s failed liquidity filter (spread or open_interest)",
+                "_evaluate_market: %s failed liquidity filter (spread or open_interest)",
                 market.ticker,
             )
-            return False
+            return None
 
         # METAR — extract obs here so it's available for the probability update below.
         icao = CITY_TO_ICAO.get(city)
@@ -397,26 +481,26 @@ class TradingBot:
         # Ensemble forecast → bracket probability.
         coords = CITY_COORDS.get(city)
         if coords is None:
-            logger.warning("_process_market: no coords for city %r, skipping", city)
-            return False
+            logger.warning("_evaluate_market: no coords for city %r, skipping", city)
+            return None
 
         cache_key = (coords[0], coords[1])
         if cache_key in self._ensemble_cache:
             forecast = self._ensemble_cache[cache_key]
-            logger.debug("_process_market: ensemble cache hit for %s (%s)", city, cache_key)
+            logger.debug("_evaluate_market: ensemble cache hit for %s (%s)", city, cache_key)
         else:
             try:
                 forecast = fetch_ensemble(coords[0], coords[1])
                 self._ensemble_cache[cache_key] = forecast
-                logger.debug("_process_market: ensemble cache miss for %s — fetched", city)
+                logger.debug("_evaluate_market: ensemble cache miss for %s — fetched", city)
             except Exception as exc:
-                logger.warning("_process_market: ensemble fetch failed for %s — %s",
+                logger.warning("_evaluate_market: ensemble fetch failed for %s — %s",
                                market.ticker, exc)
-                return False
+                return None
 
         if forecast.members_df.empty:
-            logger.warning("_process_market: empty ensemble for %s", market.ticker)
-            return False
+            logger.warning("_evaluate_market: empty ensemble for %s", market.ticker)
+            return None
 
         bp = bracket_probability(forecast.members_df, low_f, high_f,
                                  target_date=target_dt)
@@ -451,13 +535,12 @@ class TradingBot:
 
         if trade_signal.signal == Signal.HOLD:
             logger.debug("%s: HOLD (p_model=%.3f)", market.ticker, p_model)
-            return False
+            return None
 
         # Risk check.
         portfolio = self._build_portfolio()
         cost_per_contract = trade_signal.ev.cost_cents  # type: ignore[union-attr]
 
-        # Estimate quantity for risk check: bet_cents / price (will be refined).
         bankroll = self._current_bankroll()
         sizing = compute_bet_size(
             p_win=p_model,
@@ -467,7 +550,7 @@ class TradingBot:
 
         if sizing.bet_cents <= 0:
             logger.debug("%s: zero sizing, skipping", market.ticker)
-            return False
+            return None
 
         risk_req = TradeRequest(
             ticker=market.ticker,
@@ -484,24 +567,33 @@ class TradingBot:
                 send_error_alert(f"PERMANENT HALT: {decision.reason}")
             elif decision.is_pause:
                 send_error_alert(f"Trading paused: {decision.reason}")
-            return False
+            return None
 
-        # Execute.
+        return TradeCandidate(
+            market=market,
+            city=city,
+            target_dt=target_dt,
+            trade_signal=trade_signal,
+            sizing=sizing,
+            p_model=p_model,
+            edge=trade_signal.ev.edge,  # type: ignore[union-attr]
+        )
+
+    def _execute_candidate(self, candidate: TradeCandidate) -> None:
+        """Execute a trade candidate that has already passed evaluation and filtering."""
+        market       = candidate.market
+        trade_signal = candidate.trade_signal
+        sizing       = candidate.sizing
+
+        orderbook: Optional[Orderbook] = None
         try:
-            orderbook: Optional[Orderbook] = None
-            try:
-                orderbook = self._client.get_orderbook(market.ticker)
-            except Exception as exc:
-                logger.warning("%s: orderbook fetch failed (%s), using signal price",
-                               market.ticker, exc)
-
-            fill = self._trader.execute(trade_signal, sizing, orderbook)
+            orderbook = self._client.get_orderbook(market.ticker)
         except Exception as exc:
-            logger.error("%s: execution failed — %s", market.ticker, exc)
-            send_error_alert(f"Execution failed for {market.ticker}: {exc}")
-            return False
+            logger.warning("%s: orderbook fetch failed (%s), using signal price",
+                           market.ticker, exc)
 
-        # Telegram alert.
+        fill = self._trader.execute(trade_signal, sizing, orderbook)
+
         balance_after = fill.balance_after_cents  # None in live mode
         send_trade_alert(
             mode=fill.mode,
@@ -521,7 +613,6 @@ class TradingBot:
             "TradingBot: EXECUTED %s %s %d×%d¢ (trade_id=%d)",
             fill.ticker, fill.side, fill.quantity, fill.fill_price_cents, fill.trade_id,
         )
-        return True
 
     # ------------------------------------------------------------------
     # Portfolio snapshot
