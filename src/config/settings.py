@@ -127,8 +127,44 @@ NWS_USER_AGENT: str = os.getenv(
     "NWS_USER_AGENT", "KalshiWeatherBot/1.0 (configure NWS_USER_AGENT in .env)"
 )
 
-# How long to sleep between full market-scan cycles (seconds).
-CYCLE_INTERVAL_SECONDS: int = _get_int("CYCLE_INTERVAL_SECONDS", 300)  # 5 minutes
+# ---------------------------------------------------------------------------
+# Adaptive cycle interval
+#
+# The bot scans at different rates depending on the time of day (ET):
+#
+#   OVERNIGHT  (00:00 – OVERNIGHT_END_HOUR ET)
+#     Long gap: Kalshi weather markets exist but price discovery is slow
+#     overnight. Scanning every 15 minutes is sufficient and saves API calls.
+#
+#   NORMAL     (OVERNIGHT_END_HOUR – PRE_CLOSE_START_HOUR ET)
+#     Standard 5-minute cadence: enough time resolution to catch new edges
+#     without hammering the API unnecessarily.
+#
+#   PRE_CLOSE  (PRE_CLOSE_START_HOUR ET – midnight)
+#     Short gap: temperature markets approach expiry during the afternoon/
+#     evening, prices move quickly as afternoon highs are confirmed, and
+#     METAR observations become the dominant signal. 90-second cadence
+#     captures these fast-moving windows.
+#
+# CYCLE_INTERVAL_SECONDS is kept as a backward-compatible override: if set,
+# it overrides all three adaptive intervals (useful for testing or users who
+# prefer a fixed interval).
+# ---------------------------------------------------------------------------
+
+CYCLE_INTERVAL_OVERNIGHT_SECONDS: int = _get_int("CYCLE_INTERVAL_OVERNIGHT_SECONDS", 900)   # 15 min
+CYCLE_INTERVAL_NORMAL_SECONDS: int    = _get_int("CYCLE_INTERVAL_NORMAL_SECONDS", 300)       # 5 min
+CYCLE_INTERVAL_PRE_CLOSE_SECONDS: int = _get_int("CYCLE_INTERVAL_PRE_CLOSE_SECONDS", 90)    # 90 sec
+
+# ET hour (0-23) boundaries for the three windows.
+# OVERNIGHT runs from midnight to OVERNIGHT_END_HOUR.
+# NORMAL runs from OVERNIGHT_END_HOUR to PRE_CLOSE_START_HOUR.
+# PRE_CLOSE runs from PRE_CLOSE_START_HOUR to midnight.
+OVERNIGHT_END_HOUR: int     = _get_int("OVERNIGHT_END_HOUR", 6)    # 6 AM ET
+PRE_CLOSE_START_HOUR: int   = _get_int("PRE_CLOSE_START_HOUR", 18) # 6 PM ET
+
+# Backward-compatible override: if set in .env, this single value overrides
+# all adaptive intervals. Useful for tests or simple fixed-interval deployments.
+CYCLE_INTERVAL_SECONDS: int = _get_int("CYCLE_INTERVAL_SECONDS", 0)  # 0 = use adaptive
 
 # ---------------------------------------------------------------------------
 # Paths

@@ -36,7 +36,7 @@ from src.data.metar_observer import MetarObservation
 from src.data.weather_ensemble import EnsembleForecast
 from src.execution.paper_trader import PaperTrader
 from src.execution.trade_logger import TradeLogger
-from src.main import TradingBot, _count_consecutive_losses, _is_liquid
+from src.main import TradingBot, _count_consecutive_losses, _is_liquid, _cycle_interval_seconds
 from src.strategy.probability import BracketProbability
 
 
@@ -1526,3 +1526,122 @@ def test_cycle_exit_triggers_and_trade_not_in_new_open_list(tmp_path):
     # Original trade should be exited (not in open trades)
     open_trades = bot._logger.get_open_trades(mode="paper")
     assert not any(t.id == trade_id for t in open_trades)
+
+
+# ---------------------------------------------------------------------------
+# _cycle_interval_seconds — adaptive interval based on ET hour
+# ---------------------------------------------------------------------------
+
+def _et_time(hour: int, minute: int = 0) -> datetime:
+    """Build a timezone-aware ET datetime for a given hour and minute."""
+    import pytz
+    _ET = pytz.timezone("America/New_York")
+    return _ET.localize(datetime(2026, 7, 15, hour, minute, 0))
+
+
+def test_cycle_interval_overnight_start(tmp_path):
+    """Hour 0 (midnight ET) → overnight interval."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(0)) == s.CYCLE_INTERVAL_OVERNIGHT_SECONDS
+
+
+def test_cycle_interval_overnight_end_boundary(tmp_path):
+    """Hour just before OVERNIGHT_END_HOUR (default 6) → still overnight."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(s.OVERNIGHT_END_HOUR - 1)) == s.CYCLE_INTERVAL_OVERNIGHT_SECONDS
+
+
+def test_cycle_interval_normal_starts_at_boundary(tmp_path):
+    """Hour == OVERNIGHT_END_HOUR (default 6) → normal interval."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(s.OVERNIGHT_END_HOUR)) == s.CYCLE_INTERVAL_NORMAL_SECONDS
+
+
+def test_cycle_interval_normal_midday(tmp_path):
+    """Noon ET → normal interval."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(12)) == s.CYCLE_INTERVAL_NORMAL_SECONDS
+
+
+def test_cycle_interval_normal_just_before_pre_close(tmp_path):
+    """Hour just before PRE_CLOSE_START_HOUR (default 18) → still normal."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(s.PRE_CLOSE_START_HOUR - 1)) == s.CYCLE_INTERVAL_NORMAL_SECONDS
+
+
+def test_cycle_interval_pre_close_starts_at_boundary(tmp_path):
+    """Hour == PRE_CLOSE_START_HOUR (default 18) → pre-close interval."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(s.PRE_CLOSE_START_HOUR)) == s.CYCLE_INTERVAL_PRE_CLOSE_SECONDS
+
+
+def test_cycle_interval_pre_close_late_evening(tmp_path):
+    """Hour 22 (10 PM) ET → pre-close interval."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(22)) == s.CYCLE_INTERVAL_PRE_CLOSE_SECONDS
+
+
+def test_cycle_interval_fixed_override_beats_adaptive(tmp_path):
+    """
+    When CYCLE_INTERVAL_SECONDS > 0, it overrides the adaptive schedule
+    regardless of the current hour.
+    """
+    from src.config import settings as s
+    original = s.CYCLE_INTERVAL_SECONDS
+    s.CYCLE_INTERVAL_SECONDS = 60
+    try:
+        # All three windows should return the fixed value
+        assert _cycle_interval_seconds(_et_time(2))  == 60   # would be overnight
+        assert _cycle_interval_seconds(_et_time(10)) == 60   # would be normal
+        assert _cycle_interval_seconds(_et_time(20)) == 60   # would be pre-close
+    finally:
+        s.CYCLE_INTERVAL_SECONDS = original
+
+
+def test_cycle_interval_default_values_are_sensible():
+    """
+    Verify the three default intervals are ordered overnight > normal > pre_close,
+    i.e. longer gap overnight, shorter gap pre-close.
+    """
+    from src.config import settings as s
+    assert s.CYCLE_INTERVAL_OVERNIGHT_SECONDS > s.CYCLE_INTERVAL_NORMAL_SECONDS
+    assert s.CYCLE_INTERVAL_NORMAL_SECONDS    > s.CYCLE_INTERVAL_PRE_CLOSE_SECONDS
+
+
+def test_cycle_uses_adaptive_interval_in_run_loop(tmp_path):
+    """
+    _interruptible_sleep should be called with the adaptive interval,
+    not a hardcoded value.  We replace _interruptible_sleep with a function
+    that captures the argument and then sets _stop=True so the loop exits
+    after exactly one cycle.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = []  # no markets → cycle exits quickly
+
+    captured = []
+
+    def fake_sleep(secs):
+        captured.append(secs)
+        bot._stop = True  # stop after exactly one sleep
+
+    bot._interruptible_sleep = fake_sleep
+
+    from src.config import settings as s
+    # Ensure adaptive mode (CYCLE_INTERVAL_SECONDS == 0)
+    original = s.CYCLE_INTERVAL_SECONDS
+    s.CYCLE_INTERVAL_SECONDS = 0
+
+    try:
+        with patch("src.main.fetch_multiple_metars", return_value={}), \
+             patch("src.main.send_error_alert"):
+            bot.run()
+    finally:
+        s.CYCLE_INTERVAL_SECONDS = original
+
+    assert len(captured) == 1
+    # The interval must be one of the three adaptive values
+    assert captured[0] in (
+        s.CYCLE_INTERVAL_OVERNIGHT_SECONDS,
+        s.CYCLE_INTERVAL_NORMAL_SECONDS,
+        s.CYCLE_INTERVAL_PRE_CLOSE_SECONDS,
+    )

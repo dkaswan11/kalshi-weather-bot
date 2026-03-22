@@ -3,7 +3,7 @@ Entry point — python -m src.main --mode paper|live
 
 TRADING LOOP
 ------------
-Each cycle (default 5 minutes, configurable via CYCLE_INTERVAL_SECONDS):
+Each cycle (adaptive interval based on ET time — overnight 15 min, normal 5 min, pre-close 90 sec):
 
   1. Fetch all active KXHIGH markets from Kalshi.
   2. Batch-fetch METAR observations for every city in those markets.
@@ -68,6 +68,61 @@ from src.strategy.risk_manager import (
 from src.strategy.signals import generate_signal, Signal, calculate_ev, calculate_ev_no
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Adaptive cycle interval
+# ---------------------------------------------------------------------------
+
+def _cycle_interval_seconds(now_et: datetime) -> int:
+    """
+    Return how long to sleep after this cycle, based on the current ET hour.
+
+    Three windows:
+      OVERNIGHT  (00:00 – OVERNIGHT_END_HOUR)    → long interval
+      NORMAL     (OVERNIGHT_END_HOUR – PRE_CLOSE_START_HOUR) → medium interval
+      PRE_CLOSE  (PRE_CLOSE_START_HOUR – 24:00)  → short interval
+
+    Why different rates?
+      - Overnight: weather markets exist but price discovery is slow and
+        bid-ask spreads widen. Scanning every 15 minutes is sufficient.
+      - Normal business hours: 5-minute cadence catches new edges without
+        hammering the API.
+      - Pre-close: temperature is being confirmed by afternoon METARs,
+        market prices move fast, and METAR conditional updates become the
+        dominant signal. 90-second cadence captures these windows.
+
+    If settings.CYCLE_INTERVAL_SECONDS is non-zero, it overrides the
+    adaptive schedule entirely (backward-compatible fixed-interval mode).
+
+    Args:
+        now_et: Current time in Eastern Time (timezone-aware datetime).
+
+    Returns:
+        Number of seconds to sleep.
+    """
+    # Fixed override takes priority (set in .env as CYCLE_INTERVAL_SECONDS=N).
+    if settings.CYCLE_INTERVAL_SECONDS > 0:
+        return settings.CYCLE_INTERVAL_SECONDS
+
+    hour = now_et.hour
+
+    if hour < settings.OVERNIGHT_END_HOUR:
+        interval = settings.CYCLE_INTERVAL_OVERNIGHT_SECONDS
+        window   = "OVERNIGHT"
+    elif hour < settings.PRE_CLOSE_START_HOUR:
+        interval = settings.CYCLE_INTERVAL_NORMAL_SECONDS
+        window   = "NORMAL"
+    else:
+        interval = settings.CYCLE_INTERVAL_PRE_CLOSE_SECONDS
+        window   = "PRE_CLOSE"
+
+    logger.debug(
+        "_cycle_interval_seconds: ET hour=%d window=%s → %ds",
+        hour, window, interval,
+    )
+    return interval
+
 
 # ---------------------------------------------------------------------------
 # City → ICAO station mapping (for METAR fetching)
@@ -201,8 +256,17 @@ class TradingBot:
 
         Returns when self._stop is True (SIGINT/SIGTERM received).
         """
-        logger.info("TradingBot: loop started (mode=%s, interval=%ds)",
-                    self.mode.upper(), settings.CYCLE_INTERVAL_SECONDS)
+        if settings.CYCLE_INTERVAL_SECONDS > 0:
+            logger.info("TradingBot: loop started (mode=%s, fixed interval=%ds)",
+                        self.mode.upper(), settings.CYCLE_INTERVAL_SECONDS)
+        else:
+            logger.info(
+                "TradingBot: loop started (mode=%s, adaptive: overnight=%ds normal=%ds pre_close=%ds)",
+                self.mode.upper(),
+                settings.CYCLE_INTERVAL_OVERNIGHT_SECONDS,
+                settings.CYCLE_INTERVAL_NORMAL_SECONDS,
+                settings.CYCLE_INTERVAL_PRE_CLOSE_SECONDS,
+            )
 
         while not self._stop:
             if self._halt:
@@ -220,7 +284,11 @@ class TradingBot:
             self._maybe_send_daily_summary()
 
             # Sleep in small increments so Ctrl+C is responsive.
-            self._interruptible_sleep(settings.CYCLE_INTERVAL_SECONDS)
+            # Use adaptive interval based on ET time of day.
+            now_et = datetime.now(_ET)
+            interval = _cycle_interval_seconds(now_et)
+            logger.info("TradingBot: sleeping %ds until next cycle", interval)
+            self._interruptible_sleep(interval)
 
         logger.info("TradingBot: loop exited cleanly.")
 
@@ -900,10 +968,18 @@ def main() -> None:
         sys.exit(1)
 
     logger.info("Kalshi Weather Bot starting — mode=%s", effective_mode.upper())
-    logger.info("Bankroll: $%.2f | Max bet: $%.2f | Cycle: %ds",
+    if settings.CYCLE_INTERVAL_SECONDS > 0:
+        cycle_desc = f"fixed {settings.CYCLE_INTERVAL_SECONDS}s"
+    else:
+        cycle_desc = (
+            f"adaptive overnight={settings.CYCLE_INTERVAL_OVERNIGHT_SECONDS}s "
+            f"normal={settings.CYCLE_INTERVAL_NORMAL_SECONDS}s "
+            f"pre_close={settings.CYCLE_INTERVAL_PRE_CLOSE_SECONDS}s"
+        )
+    logger.info("Bankroll: $%.2f | Max bet: $%.2f | Cycle: %s",
                 settings.STARTING_BANKROLL_CENTS / 100,
                 settings.MAX_SINGLE_BET_CENTS / 100,
-                settings.CYCLE_INTERVAL_SECONDS)
+                cycle_desc)
     logger.info("Telegram alerts: %s", "enabled" if settings.TELEGRAM_ENABLED else "disabled")
 
     # Build shared components.
@@ -939,7 +1015,7 @@ def main() -> None:
 
     send_error_alert(
         f"Kalshi Weather Bot started ({effective_mode.upper()}). "
-        f"Cycle interval: {settings.CYCLE_INTERVAL_SECONDS}s."
+        f"Cycle: {cycle_desc}."
     )
 
     bot.run()
