@@ -61,9 +61,11 @@ class MetarObservation:
         Parse one record from the aviationweather.gov JSON response.
 
         The API returns temperature as a float in Celsius in the "temp" field.
-        obs_time is an ISO-8601 string.
+        The station identifier is in "icaoId" (not "stationId" as originally assumed).
+        obs_time is a Unix epoch integer (not an ISO-8601 string as originally assumed).
         """
-        station_id = record.get("stationId") or record.get("station_id", "")
+        # API field is "icaoId" — "stationId" / "station_id" do not exist in the response.
+        station_id = record.get("icaoId") or record.get("stationId") or record.get("station_id", "")
         temp_c = float(record.get("temp", 0))
 
         raw_time = record.get("obsTime") or record.get("reportTime", "")
@@ -115,7 +117,7 @@ def fetch_metar(
         "ids": station_id,
         "format": "json",
         "taf": "false",    # We only want METARs, not Terminal Aerodrome Forecasts
-        "hours": 1,        # Only fetch the most recent hour
+        "hours": 2,        # Fetch last 2 hours — 1h misses stations that report less frequently
     }
 
     response = http.get(_METAR_API_URL, params=params, timeout=_REQUEST_TIMEOUT)
