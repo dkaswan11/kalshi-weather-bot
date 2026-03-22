@@ -18,6 +18,7 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 
+import requests
 import kalshi_python
 from kalshi_python import ApiException
 
@@ -232,6 +233,34 @@ class KalshiClient:
         balance = int(response.balance or 0)
         logger.info("get_balance: %d cents ($%.2f)", balance, balance / 100)
         return balance
+
+    def get_market_result(self, ticker: str) -> Optional[str]:
+        """
+        Return the settlement result for a market ticker.
+
+        Returns 'yes' or 'no' if the market has settled (status 'settled' or
+        'finalized'). Returns None if still open or result cannot be determined.
+
+        Uses raw HTTP instead of the SDK to avoid pydantic rejecting the
+        'finalized' status value that Kalshi returns for resolved markets.
+        Swallows exceptions and returns None so callers can safely iterate
+        over many tickers without one failure stopping the rest.
+        """
+        url = f"{_KALSHI_HOST}/markets/{ticker}"
+        auth = self._client.kalshi_auth
+        headers = auth.create_auth_headers("GET", url)
+        try:
+            resp = requests.get(url, headers=headers, timeout=15)
+            resp.raise_for_status()
+            market = resp.json().get("market") or {}
+            status = (market.get("status") or "").lower()
+            if status in ("settled", "finalized"):
+                result = (market.get("result") or "").lower()
+                return result if result in ("yes", "no") else None
+            return None
+        except Exception as exc:
+            logger.warning("get_market_result(%s): failed — %s", ticker, exc)
+            return None
 
     def create_order(
         self,

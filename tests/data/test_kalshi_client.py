@@ -229,3 +229,54 @@ def test_retry_handles_network_errors():
 
     assert result == "recovered"
     assert fn.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# get_market_result
+# ---------------------------------------------------------------------------
+
+def _mock_market_response(status: str, result: str | None) -> MagicMock:
+    resp = MagicMock()
+    resp.json.return_value = {"market": {"status": status, "result": result}}
+    resp.raise_for_status = MagicMock()
+    return resp
+
+
+def test_get_market_result_returns_yes_when_settled(mock_sdk_client):
+    """Returns 'yes' when the market status is 'settled' and result is 'yes'."""
+    client, _, _ = mock_sdk_client
+    with patch("src.data.kalshi_client.requests.get",
+               return_value=_mock_market_response("settled", "yes")):
+        assert client.get_market_result("KXHIGHCHI-26MAR22-B64.5") == "yes"
+
+
+def test_get_market_result_returns_no_when_settled(mock_sdk_client):
+    """Returns 'no' when the market status is 'settled' and result is 'no'."""
+    client, _, _ = mock_sdk_client
+    with patch("src.data.kalshi_client.requests.get",
+               return_value=_mock_market_response("settled", "no")):
+        assert client.get_market_result("KXHIGHCHI-26MAR22-B64.5") == "no"
+
+
+def test_get_market_result_handles_finalized_status(mock_sdk_client):
+    """'finalized' is treated identically to 'settled'."""
+    client, _, _ = mock_sdk_client
+    with patch("src.data.kalshi_client.requests.get",
+               return_value=_mock_market_response("finalized", "no")):
+        assert client.get_market_result("KXHIGHTBOS-26MAR22-B42.5") == "no"
+
+
+def test_get_market_result_returns_none_when_active(mock_sdk_client):
+    """Returns None when the market is still active/open."""
+    client, _, _ = mock_sdk_client
+    with patch("src.data.kalshi_client.requests.get",
+               return_value=_mock_market_response("active", None)):
+        assert client.get_market_result("KXHIGHCHI-26MAR22-B64.5") is None
+
+
+def test_get_market_result_returns_none_on_network_error(mock_sdk_client):
+    """Returns None (does not raise) when the HTTP call fails."""
+    client, _, _ = mock_sdk_client
+    with patch("src.data.kalshi_client.requests.get",
+               side_effect=ConnectionError("timeout")):
+        assert client.get_market_result("KXHIGHCHI-26MAR22-B64.5") is None

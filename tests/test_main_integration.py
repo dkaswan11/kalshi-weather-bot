@@ -804,3 +804,124 @@ def test_paper_trader_logs_warning_on_large_divergence(tmp_path, caplog):
 
     assert result is not None  # trade still executed
     assert any("diverges" in record.message for record in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# _check_settlements — settlement checker
+# ---------------------------------------------------------------------------
+
+def _log_open_trade(bot: TradingBot, ticker: str = "KXHIGHCHI-26JUL15-B72.5") -> int:
+    """Log a filled paper trade with no outcome so it appears in get_open_trades()."""
+    return bot._logger.log_trade(
+        mode="paper",
+        ticker=ticker,
+        city="chicago",
+        side="YES",
+        price_cents=40,
+        fill_price_cents=40,
+        quantity=5,
+        total_cost_cents=200,
+        edge=0.20,
+        p_model=0.60,
+        reason="test",
+        order_id=None,
+        status="simulated",
+        simulated_balance_cents=49_800,
+    )
+
+
+def test_check_settlements_records_outcome_when_market_settles(tmp_path):
+    """
+    When get_market_result returns a result, the open trade should be
+    settled and removed from get_open_trades().
+    """
+    bot = _make_bot(tmp_path)
+    trade_id = _log_open_trade(bot)
+
+    # Confirm trade is open
+    assert len(bot._logger.get_open_trades(mode="paper")) == 1
+
+    bot._client.get_market_result.return_value = "yes"
+    bot._check_settlements()
+
+    # Should no longer appear as open
+    assert len(bot._logger.get_open_trades(mode="paper")) == 0
+
+    # Outcome should be recorded
+    trade = bot._logger.get_trade(trade_id)
+    assert trade is not None
+
+
+def test_check_settlements_skips_markets_still_open(tmp_path):
+    """
+    When get_market_result returns None (market not yet settled),
+    the trade should remain in get_open_trades().
+    """
+    bot = _make_bot(tmp_path)
+    _log_open_trade(bot)
+
+    bot._client.get_market_result.return_value = None
+    bot._check_settlements()
+
+    # Still open — no outcome recorded
+    assert len(bot._logger.get_open_trades(mode="paper")) == 1
+
+
+def test_check_settlements_does_nothing_when_no_open_trades(tmp_path):
+    """When there are no open trades, get_market_result should not be called."""
+    bot = _make_bot(tmp_path)
+
+    bot._check_settlements()
+
+    bot._client.get_market_result.assert_not_called()
+
+
+def test_check_settlements_continues_after_individual_error(tmp_path):
+    """
+    If get_market_result raises for one ticker, the remaining open trades
+    must still be processed (no propagation of the exception).
+    """
+    bot = _make_bot(tmp_path)
+    _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    _log_open_trade(bot, ticker="KXHIGHNY-26JUL15-B77.5")
+
+    call_count = [0]
+    def side_effect(ticker):
+        call_count[0] += 1
+        if "CHI" in ticker:
+            raise ConnectionError("timeout")
+        return "yes"
+
+    bot._client.get_market_result.side_effect = side_effect
+    bot._check_settlements()  # must not raise
+
+    # NYC trade settled; CHI trade still open because of the error
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert len(open_trades) == 1
+    assert "CHI" in open_trades[0].ticker
+    assert call_count[0] == 2  # both tickers were attempted
+
+
+def test_run_cycle_calls_check_settlements_before_market_fetch(tmp_path):
+    """
+    _check_settlements must run before _fetch_active_markets so that
+    exposure limits reflect settled positions when new trades are evaluated.
+    """
+    bot = _make_bot(tmp_path)
+    call_order = []
+
+    original_check = bot._check_settlements.__func__
+    original_fetch = bot._fetch_active_markets.__func__
+
+    def patched_check(self):
+        call_order.append("settlements")
+
+    def patched_fetch(self):
+        call_order.append("fetch")
+        return []
+
+    with patch.object(bot, "_check_settlements", lambda: call_order.append("settlements")), \
+         patch.object(bot, "_fetch_active_markets", lambda: (call_order.append("fetch"), [])[1]):
+        bot._run_cycle()
+
+    assert call_order.index("settlements") < call_order.index("fetch")

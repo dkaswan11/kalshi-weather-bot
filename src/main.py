@@ -180,8 +180,12 @@ class TradingBot:
     # ------------------------------------------------------------------
 
     def _run_cycle(self) -> None:
-        """One full scan: fetch markets → process each one."""
+        """One full scan: check settlements → fetch markets → process each one."""
         logger.info("TradingBot: starting cycle")
+
+        # Settle open positions first so exposure limits reflect closed trades
+        # before we evaluate new ones.
+        self._check_settlements()
 
         markets = self._fetch_active_markets()
         if not markets:
@@ -410,6 +414,44 @@ class TradingBot:
     # ------------------------------------------------------------------
     # Data fetching helpers
     # ------------------------------------------------------------------
+
+    def _check_settlements(self) -> None:
+        """
+        Check all open positions and record outcomes for any that have settled.
+
+        Called at the start of every cycle so exposure limits and P&L
+        reflect closed positions before we evaluate new ones.
+
+        Each ticker is checked independently — a network error on one
+        doesn't prevent the others from settling.
+        """
+        open_trades = self._logger.get_open_trades(mode=self.mode)
+        if not open_trades:
+            return
+
+        settled = 0
+        for trade in open_trades:
+            try:
+                result = self._client.get_market_result(trade.ticker)
+                if result is None:
+                    continue  # still open
+                self._trader.record_outcome(trade.id, result)
+                settled += 1
+                logger.info(
+                    "_check_settlements: %s → %s (trade_id=%d)",
+                    trade.ticker, result, trade.id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "_check_settlements: error on trade_id=%d %s — %s",
+                    trade.id, trade.ticker, exc,
+                )
+
+        if settled:
+            logger.info(
+                "_check_settlements: recorded %d/%d outcomes",
+                settled, len(open_trades),
+            )
 
     def _fetch_active_markets(self) -> list[MarketInfo]:
         """

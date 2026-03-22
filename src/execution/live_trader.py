@@ -42,6 +42,7 @@ from typing import Optional
 from src.config import settings
 from src.data.kalshi_client import KalshiClient, Orderbook
 from src.execution.paper_trader import FillResult, _validate_signal_and_sizing, _build_reason
+from src.strategy.signals import MAKER_FEE_RATE
 from src.execution.trade_logger import TradeLogger
 from src.strategy.signals import TradeSignal
 from src.strategy.position_sizer import SizingResult
@@ -206,6 +207,50 @@ class LiveTrader:
             edge=signal.ev.edge,       # type: ignore[union-attr]
             p_model=signal.p_model,
         )
+
+    def record_outcome(self, trade_id: int, market_result: str) -> float:
+        """
+        Record the settlement outcome of a live trade in the DB.
+
+        Does NOT update account balance — Kalshi credits/debits the real
+        account automatically on settlement. This method exists solely to
+        keep our DB in sync so risk checks (daily P&L, consecutive losses,
+        open exposure) reflect settled positions correctly.
+
+        Args:
+            trade_id:      The trade_id returned by execute().
+            market_result: 'yes' or 'no' — how the Kalshi market settled.
+
+        Returns:
+            Net P&L in cents (positive = profit, informational only).
+        """
+        trade = self._logger.get_trade(trade_id)
+        if trade is None:
+            raise ValueError(f"record_outcome: trade_id {trade_id} not found in DB.")
+
+        side   = trade.side.lower()
+        result = market_result.lower()
+        won    = (side == result)
+
+        fill_price = (
+            trade.fill_price_cents
+            if trade.fill_price_cents is not None
+            else trade.price_cents
+        )
+        if won:
+            gross_win = (100 - fill_price) * trade.quantity
+            pnl = gross_win * (1 - MAKER_FEE_RATE)
+        else:
+            pnl = 0.0
+
+        self._logger.log_outcome(trade_id, result, won, pnl)
+
+        logger.info(
+            "LiveTrader OUTCOME: [%d] %s %s → %s | %s | P&L=%.2f¢",
+            trade_id, trade.ticker, side, result,
+            "WON" if won else "LOST", pnl,
+        )
+        return pnl
 
     # ------------------------------------------------------------------
     # Private helpers
