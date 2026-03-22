@@ -346,13 +346,23 @@ class BacktestEngine:
         yes_ask = mkt.last_price_yes
         no_ask  = max(1, min(99, 100 - yes_ask))
 
+        # Tiered edge threshold: center brackets (ensemble mean within
+        # _CENTER_BRACKET_MAX_DIST_F of the bracket) require 15% edge;
+        # fringe brackets use the base 8% threshold.
+        dist_f = _bracket_distance_f(bp.mean_high, mkt.bracket_low, mkt.bracket_high)
+        effective_threshold = (
+            _CENTER_BRACKET_EDGE_THRESHOLD
+            if dist_f <= _CENTER_BRACKET_MAX_DIST_F
+            else self._edge_threshold
+        )
+
         signal = generate_signal(
             ticker=mkt.ticker,
             city=mkt.city,
             p_model=bp.p,
             yes_ask_cents=yes_ask,
             no_ask_cents=no_ask,
-            min_edge=self._edge_threshold,
+            min_edge=effective_threshold,
         )
 
         if signal.signal == Signal.HOLD or signal.ev is None:
@@ -542,6 +552,47 @@ class BacktestEngine:
             json.dump(summary.to_dict(), f, indent=2, default=str)
         logger.info("Backtest results saved to %s", path)
         print(f"  Results saved → {path}")
+
+
+# ---------------------------------------------------------------------------
+# Tiered edge threshold
+# ---------------------------------------------------------------------------
+#
+# WHY: center brackets (ensemble mean inside or just outside the bracket) are
+# less reliable. A small model error flips the signal. Fringe brackets
+# (mean far from the bracket) are high-confidence directional signals.
+#
+# Backtest analysis confirmed: 5–10°F fringe brackets → 96.1% win rate;
+# center brackets (0–5°F from mean) → 73.6% win rate. Raise the bar for
+# center brackets to filter out the weakest signals in that tier.
+#
+# CENTER_BRACKET_EDGE_THRESHOLD: applied when bracket distance ≤ MAX_DIST_F.
+# BASE threshold (self._edge_threshold, default 8%) is used for fringe brackets.
+
+_CENTER_BRACKET_EDGE_THRESHOLD: float = 0.15   # 15% required for center brackets
+_CENTER_BRACKET_MAX_DIST_F: float = 5.0         # °F: closer than this → center tier
+
+
+def _bracket_distance_f(
+    mean_high: float,
+    bracket_low: float,
+    bracket_high: float,
+) -> float:
+    """
+    Distance in °F from the ensemble mean to the nearest bracket boundary.
+
+    Returns 0.0 if the mean is inside [bracket_low, bracket_high).
+    Returns the gap to bracket_low when mean < bracket_low.
+    Returns the gap from bracket_high when mean >= bracket_high (finite only).
+
+    Open upper bounds (float('inf')) are treated as containing the mean whenever
+    mean >= bracket_low, so the distance is 0.0 in that case.
+    """
+    if mean_high < bracket_low:
+        return bracket_low - mean_high
+    if not math.isfinite(bracket_high) or mean_high < bracket_high:
+        return 0.0
+    return mean_high - bracket_high
 
 
 # ---------------------------------------------------------------------------

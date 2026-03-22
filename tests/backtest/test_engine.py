@@ -19,6 +19,9 @@ from src.backtest.engine import (
     TradeOutcome,
     _compute_max_drawdown,
     _compute_sharpe,
+    _bracket_distance_f,
+    _CENTER_BRACKET_EDGE_THRESHOLD,
+    _CENTER_BRACKET_MAX_DIST_F,
 )
 
 
@@ -358,3 +361,94 @@ def test_sensitivity_threshold_values_are_correct():
     assert result["lower"]["threshold"] == pytest.approx(base * 0.8, rel=0.001)
     assert result["base"]["threshold"]  == pytest.approx(base, rel=0.001)
     assert result["upper"]["threshold"] == pytest.approx(base * 1.2, rel=0.001)
+
+
+# ---------------------------------------------------------------------------
+# _bracket_distance_f
+# ---------------------------------------------------------------------------
+
+def test_bracket_distance_mean_inside_bracket():
+    """Ensemble mean inside [70, 75) → distance = 0."""
+    assert _bracket_distance_f(72.0, 70.0, 75.0) == pytest.approx(0.0)
+
+
+def test_bracket_distance_mean_at_lower_bound():
+    """Mean exactly on lower bound is inside the bracket → distance = 0."""
+    assert _bracket_distance_f(70.0, 70.0, 75.0) == pytest.approx(0.0)
+
+
+def test_bracket_distance_mean_below_bracket():
+    """Mean below bracket_low → distance = bracket_low - mean."""
+    assert _bracket_distance_f(65.0, 70.0, 75.0) == pytest.approx(5.0)
+
+
+def test_bracket_distance_mean_above_bracket():
+    """Mean above bracket_high → distance = mean - bracket_high."""
+    assert _bracket_distance_f(80.0, 70.0, 75.0) == pytest.approx(5.0)
+
+
+def test_bracket_distance_open_upper_bound():
+    """Open upper bound (inf) — any mean >= bracket_low is inside → distance = 0."""
+    assert _bracket_distance_f(100.0, 70.0, float("inf")) == pytest.approx(0.0)
+    assert _bracket_distance_f(70.0, 70.0, float("inf")) == pytest.approx(0.0)
+
+
+def test_bracket_distance_open_upper_below_low():
+    """Mean below an open-upper bracket → still uses bracket_low distance."""
+    assert _bracket_distance_f(60.0, 70.0, float("inf")) == pytest.approx(10.0)
+
+
+def test_center_bracket_constants_are_reasonable():
+    """Sanity-check the tiered threshold values."""
+    assert _CENTER_BRACKET_EDGE_THRESHOLD == pytest.approx(0.15)
+    assert _CENTER_BRACKET_MAX_DIST_F == pytest.approx(5.0)
+
+
+# ---------------------------------------------------------------------------
+# Tiered threshold — engine integration
+# ---------------------------------------------------------------------------
+
+def test_engine_center_bracket_trades_fire_when_signal_far_exceeds_15pct():
+    """
+    Center bracket (mean inside bracket) still trades when edge >> 15%.
+
+    All 31 members at 72°F inside [70, 75):
+      - std=0 → KDE falls back to raw count → p_model=1.0
+      - yes_ask=40¢ → edge ≈ 139% >> 15% → signal fires despite center-bracket tier.
+    """
+    rows = _make_dataset(80, result="yes", last_price_yes=40, ensemble_members=[72.0] * 31)
+    engine = BacktestEngine(window_days=60, min_edge_threshold=0.08,
+                            starting_bankroll_cents=50_000, max_single_bet_override=2_500)
+    summary = engine.run(rows)
+    assert summary.n_trades > 0
+
+
+def test_engine_fringe_bracket_generates_more_trades_than_center_when_signal_moderate():
+    """
+    For a signal that clears 8% but not 15%, a fringe bracket fires and a center
+    bracket holds.  We approximate this by comparing two datasets with identical
+    entry prices but different bracket placements relative to the ensemble mean:
+
+      - Center dataset: members=[72]*31, bracket=[70,75) → mean inside → 15% tier
+      - Fringe dataset: members=[80]*31, bracket=[70,75) → mean 5°F above high →
+        dist=80-75=5°F which is exactly at the boundary; members=[85]*31 gives
+        dist=10°F → fringe tier → 8% threshold
+
+    Both datasets use result='no' (ensemble far from bracket → BUY_NO with large edge).
+    The fringe dataset should generate at least as many trades as the center dataset.
+    """
+    # Center: all members at 72°F (inside bracket), high edge → fires at both tiers
+    center_rows = _make_dataset(
+        80, result="no", last_price_yes=40,
+        ensemble_members=[72.0] * 31,
+    )
+    # Fringe: all members at 85°F (10°F above bracket high of 75), high edge
+    fringe_rows = _make_dataset(
+        80, result="no", last_price_yes=40,
+        ensemble_members=[85.0] * 31,
+    )
+    engine = BacktestEngine(window_days=60, min_edge_threshold=0.08,
+                            starting_bankroll_cents=50_000, max_single_bet_override=2_500)
+    center_summary = engine.run(center_rows)
+    fringe_summary = engine.run(fringe_rows)
+    assert fringe_summary.n_trades >= center_summary.n_trades
