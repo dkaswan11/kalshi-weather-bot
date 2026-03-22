@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from src.strategy.probability import (
     bracket_probability,
     bracket_distribution,
+    metar_updated_probability,
     BracketProbability,
 )
 
@@ -149,3 +150,136 @@ def test_bracket_distribution_sums_to_one_for_exhaustive_brackets():
     results = bracket_distribution(df, brackets)
     total_p = sum(r.p for r in results)
     assert total_p == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# metar_updated_probability
+# ---------------------------------------------------------------------------
+
+def test_metar_above_bracket_high_returns_zero():
+    """
+    If current_temp >= bracket_high, the daily high must be >= bracket_high,
+    so it cannot fall in [bracket_low, bracket_high). Always returns 0.0.
+    """
+    highs = [72.0, 73.0, 74.0, 75.0]  # ensemble: some in bracket, some above
+    # current_temp = 74 >= bracket_high = 74 → hard zero
+    assert metar_updated_probability(highs, 74.0, 73.0, 74.0) == 0.0
+
+
+def test_metar_at_bracket_high_returns_zero():
+    """Exact equality on the boundary: current_temp == bracket_high → 0.0."""
+    highs = [73.5, 73.8, 74.2, 75.0]
+    assert metar_updated_probability(highs, 74.0, 73.0, 74.0) == 0.0
+
+
+def test_metar_well_above_bracket_high_returns_zero():
+    """METAR reading several degrees above bracket_high → still 0.0."""
+    highs = [72.0, 73.0, 74.0]
+    assert metar_updated_probability(highs, 80.0, 73.0, 74.0) == 0.0
+
+
+def test_metar_filters_low_members_increases_probability():
+    """
+    10 members predict 70°F (below bracket [73,74)), 10 predict 73.5°F (in bracket).
+    p_raw = 0.5 (10/20).
+    METAR = 72°F → members with high < 72 are filtered.
+      Surviving: 10 with high = 73.5 (all in bracket).
+    p_updated = 10/10 = 1.0.
+    """
+    highs = [70.0] * 10 + [73.5] * 10
+    p = metar_updated_probability(highs, 72.0, 73.0, 74.0)
+    assert p == pytest.approx(1.0)
+
+
+def test_metar_filters_high_members_decreases_probability():
+    """
+    10 members predict 73.5°F (in bracket [73,74)), 10 predict 76°F (above bracket).
+    p_raw = 0.5 (10/20).
+    METAR = 74.5°F → members with high < 74.5 are filtered.
+      Surviving: 10 with high = 76 (above bracket, none in [73, 74)).
+    p_updated = 0/10 = 0.0.
+    """
+    highs = [73.5] * 10 + [76.0] * 10
+    p = metar_updated_probability(highs, 74.5, 73.0, 74.0)
+    assert p == pytest.approx(0.0)
+
+
+def test_metar_below_all_members_leaves_probability_unchanged():
+    """
+    If current_temp is below all member_highs, no filtering occurs.
+    The probability should equal the unconditional bracket probability.
+    """
+    highs = [73.5] * 6 + [76.0] * 4  # p_raw = 0.6
+    # current_temp = 60°F → all members survive (all highs > 60)
+    p = metar_updated_probability(highs, 60.0, 73.0, 74.0)
+    assert p == pytest.approx(0.6)
+
+
+def test_metar_partial_filtering_correct_ratio():
+    """
+    20 members: 5 at 70°F, 5 at 73.5°F (in bracket), 10 at 76°F (above bracket).
+    p_raw = 5/20 = 0.25.
+    METAR = 72°F → filters out the 5 at 70°F.
+    Surviving 15: 5 at 73.5 (in bracket), 10 at 76 (above).
+    p_updated = 5/15 ≈ 0.333.
+    """
+    highs = [70.0] * 5 + [73.5] * 5 + [76.0] * 10
+    p = metar_updated_probability(highs, 72.0, 73.0, 74.0)
+    assert p == pytest.approx(5 / 15)
+
+
+def test_metar_no_members_returns_unconditional():
+    """
+    When the observed temp exceeds all ensemble member highs (unusual — ensemble
+    is too cold), fall back to the unconditional bracket probability rather than
+    returning a misleading 0.
+    """
+    # All members predict high = 65°F; METAR = 72°F (surprisingly warm day)
+    highs = [65.0] * 4  # none in bracket [73, 74) — unconditional p = 0.0
+    p = metar_updated_probability(highs, 72.0, 73.0, 74.0)
+    # Unconditional: 0/4 = 0.0
+    assert p == pytest.approx(0.0)
+
+
+def test_metar_no_members_in_bracket_but_all_above_returns_original():
+    """
+    All members at 75°F (above bracket [73,74)), METAR = 76°F > all members.
+    Observation > all members → fall back to unconditional = 0.0.
+    """
+    highs = [75.0] * 10
+    p = metar_updated_probability(highs, 76.0, 73.0, 74.0)
+    assert p == pytest.approx(0.0)
+
+
+def test_metar_empty_member_highs_returns_zero():
+    """Empty member_highs list should return 0.0 without raising."""
+    p = metar_updated_probability([], 72.0, 73.0, 74.0)
+    assert p == 0.0
+
+
+def test_metar_open_upper_bracket():
+    """bracket_high = float('inf') — current_temp never reaches it, filtering still works."""
+    # Bracket is "above 73°F" — p_raw = 1.0 (all above 73)
+    highs = [74.0, 75.0, 76.0]
+    # METAR = 74.5 → members with high < 74.5 (i.e. 74.0) are filtered
+    # Surviving: 75 and 76. Both in [73, inf). p_updated = 2/2 = 1.0.
+    p = metar_updated_probability(highs, 74.5, 73.0, float("inf"))
+    assert p == pytest.approx(1.0)
+
+
+def test_metar_update_is_monotone_with_rising_observation():
+    """
+    As the current METAR temperature rises, p_updated should be monotone:
+    once it exceeds bracket_high it locks to 0.0.
+    """
+    highs = [70.0, 71.0, 72.0, 73.5, 74.5, 75.0]  # bracket [73, 74): 1 member (73.5)
+    # At 60°F: all 6 members survive (all highs >= 60), 1 in bracket → p = 1/6
+    p_60 = metar_updated_probability(highs, 60.0, 73.0, 74.0)
+    # At 70.5°F: member 70.0 filtered (70 < 70.5), 5 remain, 1 in bracket → p = 1/5
+    p_70 = metar_updated_probability(highs, 70.5, 73.0, 74.0)
+    # At 74°F (>= bracket_high): hard zero regardless of members
+    p_74 = metar_updated_probability(highs, 74.0, 73.0, 74.0)
+
+    assert p_60 == pytest.approx(1 / 6)
+    assert p_70 == pytest.approx(1 / 5)
+    assert p_74 == 0.0

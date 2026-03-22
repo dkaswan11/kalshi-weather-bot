@@ -61,7 +61,7 @@ from src.monitoring.telegram_alerts import (
     send_trade_alert, send_daily_summary, send_error_alert,
 )
 from src.strategy.position_sizer import compute_bet_size
-from src.strategy.probability import bracket_probability
+from src.strategy.probability import bracket_probability, metar_updated_probability
 from src.strategy.risk_manager import (
     check_trade, Portfolio, Position, TradeRequest, RiskDecision, CITY_COORDS,
 )
@@ -262,14 +262,9 @@ class TradingBot:
             logger.debug("_process_market: %s has no ask prices, skipping", market.ticker)
             return False
 
-        # METAR observation (informational — log current temp, don't gate on it).
+        # METAR — extract obs here so it's available for the probability update below.
         icao = CITY_TO_ICAO.get(city)
-        if icao and icao in metars:
-            obs = metars[icao]
-            logger.info(
-                "%s: current METAR %.1f°F (%s) — bracket [%.0f, %.0f)",
-                market.ticker, obs.temp_f, icao, low_f, high_f,
-            )
+        obs: Optional[MetarObservation] = metars.get(icao) if icao else None
 
         # Ensemble forecast → bracket probability.
         coords = CITY_COORDS.get(city)
@@ -298,6 +293,24 @@ class TradingBot:
         bp = bracket_probability(forecast.members_df, low_f, high_f,
                                  target_date=target_dt)
         p_model = bp.p
+
+        # Apply METAR update: condition the ensemble probability on the current
+        # observation. The current temperature is a real-time lower bound on the
+        # daily high — members that predicted a lower peak are now impossible.
+        if obs is not None:
+            p_model_raw = p_model
+            p_model = metar_updated_probability(
+                bp.member_highs, obs.temp_f, low_f, high_f
+            )
+            logger.info(
+                "%s: METAR %.1f°F (%s) — p_model %.3f → %.3f (bracket [%.0f, %.0f))",
+                market.ticker, obs.temp_f, icao, p_model_raw, p_model, low_f, high_f,
+            )
+        else:
+            logger.debug(
+                "%s: no METAR for %s, p_model=%.3f (ensemble only)",
+                market.ticker, city, p_model,
+            )
 
         # Signal generation.
         trade_signal = generate_signal(

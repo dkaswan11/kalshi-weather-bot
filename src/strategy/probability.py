@@ -140,6 +140,85 @@ def bracket_probability(
     )
 
 
+def metar_updated_probability(
+    member_highs: list[float],
+    current_temp_f: float,
+    bracket_low: float,
+    bracket_high: float,
+) -> float:
+    """
+    Update P(daily high ∈ [bracket_low, bracket_high)) using a real-time
+    METAR temperature observation as a lower-bound constraint.
+
+    WHY THIS WORKS
+    --------------
+    The current temperature is a lower bound on the day's final high: if the
+    thermometer reads 74°F right now, the daily high must be ≥ 74°F. This
+    eliminates ensemble members that predicted a lower daily high, shifting the
+    conditional distribution toward warmer outcomes.
+
+    This is simply Bayesian conditioning on the observation:
+        P(high ∈ bracket | high ≥ current_temp)
+      = P(high ∈ bracket AND high ≥ current_temp) / P(high ≥ current_temp)
+    implemented empirically using the ensemble member highs.
+
+    Special cases
+    -------------
+    - current_temp ≥ bracket_high: the high has already passed the bracket
+      ceiling (high ≥ current_temp ≥ bracket_high). YES cannot win. Returns 0.0.
+    - All members filtered (observed temp above all forecasts, which is unusual):
+      the ensemble is too low to condition on. Falls back to the unconditional
+      probability to avoid returning a misleadingly precise zero.
+
+    Args:
+        member_highs:   Daily-high forecast for each ensemble member (°F).
+        current_temp_f: Current METAR temperature (°F) — lower bound on daily high.
+        bracket_low:    Bracket lower bound, inclusive.
+        bracket_high:   Bracket upper bound, exclusive.
+
+    Returns:
+        Conditional probability in [0.0, 1.0].
+    """
+    highs = np.array(member_highs, dtype=float)
+    n_total = len(highs)
+
+    if n_total == 0:
+        return 0.0
+
+    # Hard constraint: daily high ≥ current_temp ≥ bracket_high → YES is dead.
+    if current_temp_f >= bracket_high:
+        return 0.0
+
+    # Condition on high ≥ current_temp (eliminate impossible members).
+    surviving = highs[highs >= current_temp_f]
+
+    if len(surviving) == 0:
+        # All ensemble members predicted a high below what we're currently
+        # observing — the forecast is clearly too cold. Fall back to the
+        # unconditional probability (computed from all members) rather than
+        # returning 0, which would incorrectly signal certainty.
+        n_in = int(((highs >= bracket_low) & (highs < bracket_high)).sum())
+        logger.debug(
+            "metar_updated_probability: all %d members below observed %.1f°F — "
+            "returning unconditional probability",
+            n_total, current_temp_f,
+        )
+        return n_in / n_total
+
+    n_in_surviving = int(
+        ((surviving >= bracket_low) & (surviving < bracket_high)).sum()
+    )
+    p_updated = n_in_surviving / len(surviving)
+
+    logger.debug(
+        "metar_updated_probability: %.1f°F obs → %d/%d members survive "
+        "(%d in bracket [%.1f, %.1f)) → p=%.3f",
+        current_temp_f, len(surviving), n_total,
+        n_in_surviving, bracket_low, bracket_high, p_updated,
+    )
+    return p_updated
+
+
 def bracket_distribution(
     members_df: pd.DataFrame,
     brackets: list[tuple[float, float]],

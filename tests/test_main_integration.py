@@ -119,6 +119,30 @@ def _half_in_bracket(low_f: float = 70.0, high_f: float = 75.0) -> EnsembleForec
     )
 
 
+def _ensemble_half_above_bracket(low_f: float = 72.0, high_f: float = 73.0,
+                                 n: int = 20) -> EnsembleForecast:
+    """
+    Ensemble where half the members land in [low_f, high_f) and half above high_f.
+    p_raw = 0.5 — useful for METAR update tests where we can push p to 0 by
+    supplying a METAR temp that's inside (low_f, high_f), filtering out the
+    in-bracket members.
+    """
+    in_temp  = (low_f + high_f) / 2   # e.g. 72.5, inside bracket
+    out_temp = high_f + 2.0           # e.g. 75.0, above bracket
+    timestamps = pd.date_range("2026-07-15 00:00", periods=24, freq="h", tz="UTC")
+    member_cols = {}
+    for i in range(n // 2):
+        member_cols[f"gfs025_member{i+1:02d}"] = [in_temp] * 24
+    for i in range(n // 2, n):
+        member_cols[f"gfs025_member{i+1:02d}"] = [out_temp] * 24
+    df = pd.DataFrame(member_cols, index=timestamps)
+    return EnsembleForecast(
+        members_df=df,
+        models_fetched=["gfs025"],
+        lat=41.98, lon=-87.90,
+    )
+
+
 def _metar(temp_f: float = 72.0, station: str = "KORD") -> MetarObservation:
     return MetarObservation(
         temp_c=(temp_f - 32) * 5 / 9,
@@ -1060,3 +1084,126 @@ def test_ensemble_cache_miss_on_api_error_does_not_cache(tmp_path):
 
     # Both markets attempted their own fetch — failure must not be cached
     assert call_count[0] == 2
+
+
+# ---------------------------------------------------------------------------
+# METAR → probability update
+# ---------------------------------------------------------------------------
+
+def test_cycle_metar_above_bracket_blocks_yes_trade(tmp_path):
+    """
+    All ensemble members are in the bracket [72, 73) — p_raw ≈ 1.0, market at 35¢.
+    Normally BUY_YES fires. But if METAR = 73.0°F >= bracket_high=73, p_updated → 0.
+    Signal becomes HOLD → no trade.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)  # bracket [72, 73)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    # METAR at bracket_high (73°F) — hard constraint fires
+    metar_kord = _metar(temp_f=73.0, station="KORD")
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket(72.0, 73.0)), \
+         patch("src.main.fetch_multiple_metars", return_value={"KORD": metar_kord}):
+        bot._run_cycle()
+
+    assert len(bot._logger.get_all_trades()) == 0
+
+
+def test_cycle_metar_below_bracket_ceiling_allows_trade(tmp_path):
+    """
+    Same ensemble and market. METAR = 70°F (below bracket_low=72).
+    No filtering occurs — p_model stays ≈ 1.0. BUY_YES fires.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    metar_kord = _metar(temp_f=70.0, station="KORD")
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket(72.0, 73.0)), \
+         patch("src.main.fetch_multiple_metars", return_value={"KORD": metar_kord}):
+        bot._run_cycle()
+
+    trades = bot._logger.get_all_trades()
+    assert len(trades) == 1
+    assert trades[0].side == "YES"
+
+
+def test_cycle_metar_filters_in_bracket_members_reduces_p(tmp_path):
+    """
+    Half ensemble in bracket [72,73), half above at 75°F. p_raw = 0.5, market at 35¢.
+    METAR = 73.5°F → filters out in-bracket members (high=72.5 < 73.5).
+    Only above-bracket members (high=75) survive → p_updated = 0.0 → HOLD → no trade.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    # METAR between in_temp (72.5) and out_temp (75) but above bracket_low:
+    # all in-bracket members have high=72.5 < 73.5 → filtered out
+    metar_kord = _metar(temp_f=73.5, station="KORD")
+
+    with patch("src.main.fetch_ensemble",
+               return_value=_ensemble_half_above_bracket(72.0, 73.0)), \
+         patch("src.main.fetch_multiple_metars", return_value={"KORD": metar_kord}):
+        bot._run_cycle()
+
+    # p_updated = 0 → HOLD
+    assert len(bot._logger.get_all_trades()) == 0
+
+
+def test_cycle_missing_metar_uses_ensemble_only(tmp_path):
+    """
+    When no METAR is available for a city, the raw ensemble probability is used
+    unchanged. If ensemble gives strong edge, trade should still execute.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    # Empty METAR dict — no KORD observation
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    # Ensemble alone gives p≈1 → should still trade
+    assert len(bot._logger.get_all_trades()) == 1
+
+
+def test_cycle_metar_update_applied_per_market_independently(tmp_path):
+    """
+    Two cities: CHI with METAR above bracket_high (blocks YES), NYC without METAR.
+    CHI should not trade; NYC should trade on ensemble alone.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),   # CHI blocked by METAR
+        _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=35),    # NYC: ensemble only
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    # CHI METAR at bracket_high → p=0. No KXHIGHNY METAR available.
+    metar_kord = _metar(temp_f=73.0, station="KORD")  # bracket_high for B72.5 = 73
+
+    def ensemble_for_city(lat, lon, *args, **kwargs):
+        if lat > 41:          # CHI lat ≈ 41.98
+            return _ensemble_all_in_bracket(72.0, 73.0)
+        return _ensemble_all_in_bracket(77.0, 78.0)  # NYC bracket
+
+    with patch("src.main.fetch_ensemble", side_effect=ensemble_for_city), \
+         patch("src.main.fetch_multiple_metars",
+               return_value={"KORD": metar_kord}):  # only CHI has METAR
+        bot._run_cycle()
+
+    trades = bot._logger.get_all_trades()
+    assert len(trades) == 1
+    assert "NY" in trades[0].ticker  # only NYC traded
