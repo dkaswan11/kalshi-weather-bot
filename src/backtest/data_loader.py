@@ -418,6 +418,11 @@ class DataLoader:
         'settled', 'determined') in its pydantic model — so it raises
         ValidationError before we ever see the data. Making the HTTP call
         ourselves and parsing the raw JSON avoids this entirely.
+
+        Entry price priority:
+          1. VWAP of trades in the final 2 hours before close (most realistic fill proxy)
+          2. last_price / yes_ask from the market endpoint (single snapshot)
+          3. 50¢ (neutral fallback when no trade data exists at all)
         """
         _BASE = "https://api.elections.kalshi.com/trade-api/v2"
         auth  = self._kalshi._client.kalshi_auth  # KalshiAuth from the SDK
@@ -452,8 +457,20 @@ class DataLoader:
                 parsed = parse_ticker(ticker)
                 if parsed is None:
                     continue
-                # Use last_price if available; fall back to yes_ask, then 50.
-                last_price = m.get("last_price") or m.get("yes_ask") or 50
+
+                close_time = str(m.get("close_time") or "")
+
+                # Three-tier entry price: VWAP > last_price > 50¢
+                entry_price = self._fetch_market_vwap(ticker, close_time, auth, _BASE)
+                if entry_price is None:
+                    entry_price = int(m.get("last_price") or m.get("yes_ask") or 0) or None
+                if entry_price is None:
+                    entry_price = 50
+                    logger.debug(
+                        "_fetch_settled_markets: no trade data for %s — using 50¢ fallback",
+                        ticker,
+                    )
+
                 records.append(MarketRecord(
                     ticker=ticker,
                     city=parsed["city"],
@@ -461,8 +478,8 @@ class DataLoader:
                     bracket_low=parsed["bracket_low"],
                     bracket_high=parsed["bracket_high"],
                     result=(m.get("result") or "").lower(),
-                    last_price_yes=int(last_price),
-                    close_time=str(m.get("close_time") or ""),
+                    last_price_yes=entry_price,
+                    close_time=close_time,
                 ))
 
             cursor = data.get("cursor")
@@ -471,6 +488,80 @@ class DataLoader:
 
         logger.info("_fetch_settled_markets: fetched %d records", len(records))
         return records
+
+    def _fetch_market_vwap(
+        self,
+        ticker: str,
+        close_time: str,
+        auth,
+        base_url: str,
+    ) -> Optional[int]:
+        """
+        Compute the VWAP of YES-side trades in the final 2 hours before market close.
+
+        Why VWAP over the last 2 hours?
+        A limit-order bot entering a position would fill at prices prevailing
+        in the run-up to close, not at a single last-traded snapshot. The 2-hour
+        window captures the price discovery period when weather data is firmest
+        and trading volume is highest, giving a realistic entry price estimate.
+
+        Returns the VWAP in cents (rounded), or None if:
+        - close_time is missing/unparseable
+        - no trades exist in the window
+        - the HTTP request fails for any reason (caller falls back to last_price)
+        """
+        if not close_time:
+            return None
+
+        # Parse close_time; handle both 'Z' suffix and '+00:00' offset.
+        try:
+            close_dt = datetime.fromisoformat(close_time.replace("Z", "+00:00"))
+        except ValueError:
+            logger.warning("_fetch_market_vwap: unparseable close_time %r for %s",
+                           close_time, ticker)
+            return None
+
+        window_start = close_dt - timedelta(hours=2)
+        min_ts = int(window_start.timestamp())
+        max_ts = int(close_dt.timestamp())
+
+        url = f"{base_url}/markets/{ticker}/trades"
+        headers = auth.create_auth_headers("GET", url)
+        headers["Content-Type"] = "application/json"
+
+        total_value = 0   # sum(yes_price × count)
+        total_count = 0   # sum(count)
+        cursor: Optional[str] = None
+
+        while True:
+            params: dict = {"min_ts": min_ts, "max_ts": max_ts, "limit": 200}
+            if cursor:
+                params["cursor"] = cursor
+
+            try:
+                resp = self._session.get(url, params=params, headers=headers,
+                                         timeout=_REQUEST_TIMEOUT)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception as exc:
+                logger.warning("_fetch_market_vwap: request failed for %s: %s", ticker, exc)
+                return None
+
+            for trade in data.get("trades") or []:
+                price = trade.get("yes_price")
+                count = trade.get("count") or 0
+                if price is not None and count > 0:
+                    total_value += price * count
+                    total_count += count
+
+            cursor = data.get("cursor")
+            if not cursor or not data.get("trades"):
+                break
+
+        if total_count == 0:
+            return None
+
+        return round(total_value / total_count)
 
     # ------------------------------------------------------------------
     # Weather data
