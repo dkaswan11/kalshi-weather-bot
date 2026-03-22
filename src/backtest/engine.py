@@ -105,6 +105,26 @@ class WindowResult:
         return sum(t.pnl_cents for t in self.trades)
 
 
+_VALID_PRICE_MODES = ("neutral", "fair")
+
+# Price mode documentation:
+#
+#   neutral (default)
+#     Uses mkt.last_price_yes as the entry price — typically 50¢ for settled
+#     markets because Kalshi doesn't retain intraday price history.  Edge and
+#     P&L figures are *inflated*: you'd never buy a 5%-probability YES bracket
+#     at 50¢ in real life.  Useful as a pure signal-quality benchmark.
+#
+#   fair
+#     Sets yes_ask = round(p_model * 100), clamped to [1, 99].  The market is
+#     assumed to be efficient — it prices brackets exactly at our model's
+#     probability.  Because market price = our model price, the edge collapses
+#     to ≈ -fee, and few (or no) trades fire.  This is the *pessimistic lower
+#     bound*: how much we earn when the market already knows what we know.
+#     A profitable result here means the strategy is robust to a very efficient
+#     market; near-zero is the expected result and is still informative.
+
+
 @dataclass
 class BacktestSummary:
     """Aggregate metrics across all walk-forward windows."""
@@ -117,13 +137,17 @@ class BacktestSummary:
     profit_factor: float
     avg_edge: float
     edge_threshold_used: float
+    price_mode: str = "neutral"
     window_results: list[WindowResult] = field(default_factory=list)
 
     def print_report(self) -> None:
         """Print a human-readable summary to stdout."""
         _hr = "─" * 55
         print(f"\n{_hr}")
-        print(f"  BACKTEST SUMMARY  (edge threshold: {self.edge_threshold_used:.1%})")
+        print(
+            f"  BACKTEST SUMMARY  "
+            f"(edge ≥ {self.edge_threshold_used:.1%}, price: {self.price_mode})"
+        )
         print(_hr)
         print(f"  Windows            : {self.n_windows}")
         print(f"  Total trades       : {self.n_trades}")
@@ -134,6 +158,17 @@ class BacktestSummary:
         print(f"  Profit factor      : {self.profit_factor:.2f}x")
         print(f"  Avg edge at entry  : {self.avg_edge:.1%}")
         print(_hr)
+        if self.price_mode == "neutral":
+            print(
+                "  ⚠  Price mode 'neutral': entry prices are 50¢ placeholders.\n"
+                "     P&L is inflated — run with --price-mode fair for a\n"
+                "     realistic lower-bound estimate."
+            )
+        elif self.price_mode == "fair":
+            print(
+                "  ℹ  Price mode 'fair': entry = p_model × 100 (efficient-market\n"
+                "     lower bound).  Near-zero P&L is the expected result here."
+            )
 
     def to_dict(self) -> dict:
         """Serialise to a plain dict for JSON output."""
@@ -175,6 +210,7 @@ class BacktestEngine:
         starting_bankroll_cents: int = 50_000,
         kelly_fraction_override: Optional[float] = None,
         max_single_bet_override: Optional[int] = None,
+        price_mode: str = "neutral",
     ) -> None:
         """
         Args:
@@ -184,7 +220,16 @@ class BacktestEngine:
             starting_bankroll_cents: Simulated starting balance.
             kelly_fraction_override: Override KELLY_FRACTION from settings.
             max_single_bet_override: Override MAX_SINGLE_BET_CENTS from settings.
+            price_mode:             How to set the entry price for each trade.
+                                    'neutral' — use mkt.last_price_yes (50¢ placeholder
+                                    for most settled markets; inflated P&L).
+                                    'fair'    — use round(p_model * 100); efficient-market
+                                    lower bound (near-zero P&L expected).
         """
+        if price_mode not in _VALID_PRICE_MODES:
+            raise ValueError(
+                f"price_mode must be one of {_VALID_PRICE_MODES}, got {price_mode!r}"
+            )
         self._window_days = window_days
         self._train_days  = int(window_days * train_ratio)
         self._test_days   = window_days - self._train_days
@@ -197,6 +242,7 @@ class BacktestEngine:
         self._bankroll      = starting_bankroll_cents
         self._kelly_frac    = kelly_fraction_override
         self._max_single    = max_single_bet_override
+        self._price_mode    = price_mode
 
     # ------------------------------------------------------------------
     # Main entry point
@@ -301,18 +347,48 @@ class BacktestEngine:
           2. Run bracket_probability to get p_model.
           3. Run generate_signal to get BUY_YES / BUY_NO / HOLD.
           4. If trade: size with Kelly, record outcome vs actual result.
+
+        CORRELATION FILTER — one bracket per city per day:
+          Multiple brackets for the same city on the same date are highly
+          correlated — they all resolve against the same observed high
+          temperature.  Treating them as independent overstates exposure and
+          inflates apparent diversification.  After evaluating every bracket,
+          only the single highest-edge candidate is kept per (city, date) pair.
         """
         outcomes: list[TradeOutcome] = []
         live_bankroll = self._bankroll
 
+        # Group rows by (date, city) and sort chronologically so bankroll
+        # updates remain in the correct order across the test window.
+        groups: dict[tuple[str, str], list[BacktestRow]] = {}
         for row in rows:
-            outcome = self._evaluate_row(row, live_bankroll)
-            if outcome is None:
-                continue
-            outcomes.append(outcome)
+            key = (row.market.date, row.market.city)
+            groups.setdefault(key, []).append(row)
 
-            # Update simulated bankroll for next trade's Kelly sizing
-            live_bankroll = max(1, live_bankroll + int(outcome.pnl_cents))
+        for (date, city), group_rows in sorted(groups.items()):
+            # Evaluate every bracket for this city/date.
+            candidates: list[TradeOutcome] = []
+            for row in group_rows:
+                outcome = self._evaluate_row(row, live_bankroll)
+                if outcome is not None:
+                    candidates.append(outcome)
+
+            if not candidates:
+                continue
+
+            # Keep only the highest-edge bracket.
+            best = max(candidates, key=lambda t: t.edge)
+            if len(candidates) > 1:
+                dropped = [c.ticker for c in candidates if c is not best]
+                logger.debug(
+                    "_simulate_test_period: %s %s — kept %s (edge=%.1f%%), "
+                    "dropped %d correlated bracket(s): %s",
+                    date, city, best.ticker, best.edge * 100,
+                    len(dropped), dropped,
+                )
+
+            outcomes.append(best)
+            live_bankroll = max(1, live_bankroll + int(best.pnl_cents))
 
         return outcomes
 
@@ -342,9 +418,16 @@ class BacktestEngine:
             logger.debug("bracket_probability failed for %s: %s", mkt.ticker, exc)
             return None
 
-        # Market prices: last_price_yes is our entry for YES; NO entry ≈ complement
-        yes_ask = mkt.last_price_yes
-        no_ask  = max(1, min(99, 100 - yes_ask))
+        # Entry price depends on price_mode:
+        #   neutral — use cached market price (50¢ for most settled markets)
+        #   fair    — use p_model * 100 to simulate an efficient market where the
+        #             market already knows our model's probability.  Edge collapses
+        #             to ≈ -fee; this is the pessimistic live-trading lower bound.
+        if self._price_mode == "fair":
+            yes_ask = max(1, min(99, round(bp.p * 100)))
+        else:
+            yes_ask = mkt.last_price_yes
+        no_ask = max(1, min(99, 100 - yes_ask))
 
         # Tiered edge threshold: center brackets (ensemble mean within
         # _CENTER_BRACKET_MAX_DIST_F of the bracket) require 15% edge;
@@ -446,6 +529,7 @@ class BacktestEngine:
             profit_factor=round(profit_factor, 3) if profit_factor != float("inf") else 999.0,
             avg_edge=round(avg_edge, 4),
             edge_threshold_used=self._edge_threshold,
+            price_mode=self._price_mode,
             window_results=window_results,
         )
 
@@ -455,6 +539,7 @@ class BacktestEngine:
             win_rate=0.0, max_drawdown_cents=0.0, sharpe_ratio=0.0,
             profit_factor=0.0, avg_edge=0.0,
             edge_threshold_used=self._edge_threshold,
+            price_mode=self._price_mode,
         )
 
     # ------------------------------------------------------------------
@@ -492,6 +577,7 @@ class BacktestEngine:
                 starting_bankroll_cents=self._bankroll,
                 kelly_fraction_override=self._kelly_frac,
                 max_single_bet_override=self._max_single,
+                price_mode=self._price_mode,
             )
             summary = engine.run(rows)
             results[label] = {
@@ -692,6 +778,18 @@ if __name__ == "__main__":
             "or a specific series like 'KXHIGHCHI' for just Chicago."
         ),
     )
+    parser.add_argument(
+        "--price-mode", default="neutral", choices=["neutral", "fair"],
+        dest="price_mode",
+        help=(
+            "How to price entry for each trade. "
+            "'neutral' (default): use cached market price — 50¢ for most settled markets. "
+            "P&L is inflated because the market would never price a 5%% bracket at 50¢. "
+            "'fair': set yes_ask = round(p_model * 100). Simulates an efficient market "
+            "that already knows our model's probability. This is the pessimistic lower "
+            "bound — near-zero P&L is expected since edge collapses to ≈ -fee."
+        ),
+    )
     args = parser.parse_args()
 
     # ------------------------------------------------------------------
@@ -738,6 +836,7 @@ if __name__ == "__main__":
     engine = BacktestEngine(
         window_days=args.window,
         starting_bankroll_cents=args.bankroll,
+        price_mode=args.price_mode,
     )
 
     print(f"\nRunning walk-forward backtest (window={args.window}d, "

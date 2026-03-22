@@ -1,0 +1,91 @@
+{
+  "n_windows": 0,
+  "n_trades": 0,
+  "total_pnl_cents": 0.0,
+  "win_rate": 0.0,
+  "max_drawdown_cents": 0.0,
+  "sharpe_ratio": 0.0,
+  "profit_factor": 0.0,
+  "avg_edge": 0.0,
+  "edge_threshold_used": 0.08,
+  "price_mode": "fair",
+  "window_results": [
+    {
+      "window_id": 1,
+      "train_start": "2025-09-22",
+      "train_end": "2025-10-31",
+      "test_start": "2025-11-01",
+      "test_end": "2025-11-20",
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "total_pnl_cents": 0,
+      "trades": []
+    },
+    {
+      "window_id": 2,
+      "train_start": "2025-10-12",
+      "train_end": "2025-11-20",
+      "test_start": "2025-11-21",
+      "test_end": "2025-12-10",
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "total_pnl_cents": 0,
+      "trades": []
+    },
+    {
+      "window_id": 3,
+      "train_start": "2025-11-01",
+      "train_end": "2025-12-10",
+      "test_start": "2025-12-11",
+      "test_end": "2025-12-30",
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "total_pnl_cents": 0,
+      "trades": []
+    },
+    {
+      "window_id": 4,
+      "train_start": "2025-11-21",
+      "train_end": "2025-12-30",
+      "test_start": "2025-12-31",
+      "test_end": "2026-01-19",
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "total_pnl_cents": 0,
+      "trades": []
+    },
+    {
+      "window_id": 5,
+      "train_start": "2025-12-11",
+      "train_end": "2026-01-19",
+      "test_start": "2026-01-20",
+      "test_end": "2026-02-08",
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "total_pnl_cents": 0,
+      "trades": []
+    },
+    {
+      "window_id": 6,
+      "train_start": "2025-12-31",
+      "train_end": "2026-02-08",
+      "test_start": "2026-02-09",
+      "test_end": "2026-02-28",
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "total_pnl_cents": 0,
+      "trades": []
+    },
+    {
+      "window_id": 7,
+      "train_start": "2026-01-20",
+      "train_end": "2026-02-28",
+      "test_start": "2026-03-01",
+      "test_end": "2026-03-20",
+      "n_trades": 0,
+      "win_rate": 0.0,
+      "total_pnl_cents": 0,
+      "trades": []
+    }
+  ]
+}
