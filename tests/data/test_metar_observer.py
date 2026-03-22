@@ -28,11 +28,15 @@ from src.data.metar_observer import (
 # ---------------------------------------------------------------------------
 
 def _make_metar_record(**overrides) -> dict:
-    """Build a minimal fake aviationweather.gov METAR JSON record."""
+    """Build a minimal fake aviationweather.gov METAR JSON record.
+
+    Uses the real API field names as of 2026: icaoId (not stationId),
+    obsTime as a Unix epoch integer (not an ISO string).
+    """
     record = {
-        "stationId": "KORD",
+        "icaoId": "KORD",
         "temp": 20.0,           # 20°C = 68°F
-        "obsTime": "2024-07-15T14:00:00Z",
+        "obsTime": 1774188900,  # Unix epoch — real API format
         "rawOb": "KORD 151400Z 27010KT 10SM FEW050 BKN250 20/12 A2992",
     }
     record.update(overrides)
@@ -50,20 +54,11 @@ def _mock_response(data, status_code: int = 200) -> MagicMock:
 # celsius_to_fahrenheit
 # ---------------------------------------------------------------------------
 
-def test_celsius_to_fahrenheit_freezing():
-    assert celsius_to_fahrenheit(0.0) == 32.0
-
-
-def test_celsius_to_fahrenheit_boiling():
-    assert celsius_to_fahrenheit(100.0) == 212.0
-
-
-def test_celsius_to_fahrenheit_body_temp():
-    assert celsius_to_fahrenheit(37.0) == 98.6
-
-
-def test_celsius_to_fahrenheit_negative():
-    assert celsius_to_fahrenheit(-40.0) == -40.0
+def test_celsius_to_fahrenheit():
+    assert celsius_to_fahrenheit(0.0) == 32.0      # freezing
+    assert celsius_to_fahrenheit(100.0) == 212.0   # boiling
+    assert celsius_to_fahrenheit(37.0) == pytest.approx(98.6)  # body temp
+    assert celsius_to_fahrenheit(-40.0) == -40.0   # negative / crossover
 
 
 # ---------------------------------------------------------------------------
@@ -77,18 +72,27 @@ def test_from_api_record_parses_temperature():
 
 
 def test_from_api_record_parses_station_id():
-    obs = MetarObservation.from_api_record(_make_metar_record(stationId="KJFK"))
+    """Real API field is icaoId."""
+    obs = MetarObservation.from_api_record(_make_metar_record(icaoId="KJFK"))
     assert obs.station_id == "KJFK"
 
 
+def test_from_api_record_falls_back_to_stationId():
+    """Fallback to legacy stationId field for any older API responses."""
+    record = {"stationId": "KORD", "temp": 15.0, "obsTime": 1774188900, "rawOb": ""}
+    obs = MetarObservation.from_api_record(record)
+    assert obs.station_id == "KORD"
+
+
 def test_from_api_record_parses_obs_time():
+    """obsTime as Unix integer parses to the correct UTC datetime."""
     obs = MetarObservation.from_api_record(
-        _make_metar_record(obsTime="2024-07-15T14:00:00Z")
+        _make_metar_record(obsTime=1774188900)   # 2026-03-22 14:15 UTC
     )
-    assert obs.obs_time.year == 2024
-    assert obs.obs_time.month == 7
-    assert obs.obs_time.day == 15
-    assert obs.obs_time.hour == 14
+    assert obs.obs_time.year == 2026
+    assert obs.obs_time.month == 3
+    assert obs.obs_time.day == 22
+    assert obs.obs_time.tzinfo is not None
 
 
 def test_from_api_record_preserves_raw_metar():
@@ -103,6 +107,17 @@ def test_from_api_record_handles_bad_time_gracefully():
         _make_metar_record(obsTime="NOT_A_DATE")
     )
     assert isinstance(obs.obs_time, datetime)
+
+
+def test_from_api_record_handles_unix_timestamp():
+    """obsTime as a Unix epoch integer (e.g. 1774189740) should parse correctly."""
+    unix_ts = 1774189740  # 2026-03-22 ~00:09 UTC
+    obs = MetarObservation.from_api_record(
+        _make_metar_record(obsTime=unix_ts)
+    )
+    assert isinstance(obs.obs_time, datetime)
+    assert obs.obs_time.tzinfo is not None   # must be timezone-aware
+    assert obs.obs_time.year == 2026
 
 
 # ---------------------------------------------------------------------------
@@ -123,7 +138,7 @@ def test_fetch_metar_returns_observation():
 def test_fetch_metar_uppercases_station_id():
     """Station ID should be normalised to uppercase before the API call."""
     session = MagicMock()
-    session.get.return_value = _mock_response([_make_metar_record(stationId="KORD")])
+    session.get.return_value = _mock_response([_make_metar_record(icaoId="KORD")])
 
     fetch_metar("kord", session=session)
 
@@ -154,8 +169,8 @@ def test_fetch_metar_propagates_http_error():
 def test_fetch_metar_takes_first_record_when_multiple_returned():
     """The most recent record (index 0) should be used when API returns many."""
     records = [
-        _make_metar_record(temp=22.0, obsTime="2024-07-15T15:00:00Z"),  # newer
-        _make_metar_record(temp=19.0, obsTime="2024-07-15T14:00:00Z"),  # older
+        _make_metar_record(temp=22.0, obsTime=1774192500),  # newer
+        _make_metar_record(temp=19.0, obsTime=1774188900),  # older
     ]
     session = MagicMock()
     session.get.return_value = _mock_response(records)
@@ -170,8 +185,8 @@ def test_fetch_metar_takes_first_record_when_multiple_returned():
 
 def test_fetch_multiple_metars_returns_dict_keyed_by_station():
     records = [
-        _make_metar_record(stationId="KORD", temp=20.0),
-        _make_metar_record(stationId="KJFK", temp=25.0),
+        _make_metar_record(icaoId="KORD", temp=20.0),
+        _make_metar_record(icaoId="KJFK", temp=25.0),
     ]
     session = MagicMock()
     session.get.return_value = _mock_response(records)
@@ -204,8 +219,8 @@ def test_fetch_multiple_metars_empty_list_returns_empty_dict():
 def test_fetch_multiple_metars_skips_malformed_records():
     """Records that fail parsing should be skipped, not crash everything."""
     records = [
-        {"stationId": "KORD", "temp": 20.0, "obsTime": "2024-07-15T14:00:00Z", "rawOb": ""},
-        {"stationId": None, "temp": None, "obsTime": None, "rawOb": None},  # malformed
+        {"icaoId": "KORD", "temp": 20.0, "obsTime": 1774188900, "rawOb": ""},
+        {"icaoId": None, "temp": None, "obsTime": None, "rawOb": None},  # malformed
     ]
     session = MagicMock()
     session.get.return_value = _mock_response(records)

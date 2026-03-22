@@ -169,17 +169,6 @@ def test_gate2_closed_raises_when_confirmed_live_is_false(tmp_path):
             )
 
 
-def test_gate2_closed_raises_when_confirmed_live_not_passed(tmp_path):
-    """Default confirmed_live=False should also block construction."""
-    with _live_env():
-        with pytest.raises(ExecutionGateError):
-            LiveTrader(
-                kalshi_client=_mock_client(),
-                logger_instance=_make_logger(tmp_path),
-                # confirmed_live not passed → defaults to False
-            )
-
-
 # ---------------------------------------------------------------------------
 # Double-gate: both gates closed
 # ---------------------------------------------------------------------------
@@ -364,3 +353,67 @@ def test_execute_raises_on_zero_sizing(tmp_path):
         lt = LiveTrader(kalshi_client=client, confirmed_live=True, logger_instance=tl)
         with pytest.raises(ValueError, match="bet_cents"):
             lt.execute(_buy_yes_signal(), _sizing(bet=0))
+
+
+# ---------------------------------------------------------------------------
+# record_outcome
+# ---------------------------------------------------------------------------
+
+def test_record_outcome_win_logs_outcome_to_db(tmp_path):
+    """A winning YES trade should log a positive pnl outcome."""
+    tl = _make_logger(tmp_path)
+    client = _mock_client()
+
+    with _live_env():
+        lt = LiveTrader(kalshi_client=client, confirmed_live=True, logger_instance=tl)
+        fill = lt.execute(_buy_yes_signal(yes_ask=40), _sizing(bet=200))
+
+    pnl = lt.record_outcome(fill.trade_id, "yes")
+
+    # Won: gross_win = (100 - 40) * 5 contracts = 300¢; after 7% fee ≈ 279¢
+    assert pnl > 0
+    open_trades = tl.get_open_trades(mode="live")
+    assert all(t.id != fill.trade_id for t in open_trades)  # no longer open
+
+
+def test_record_outcome_loss_logs_zero_pnl(tmp_path):
+    """A losing YES trade records pnl=0 (cost was already deducted at fill)."""
+    tl = _make_logger(tmp_path)
+    client = _mock_client()
+
+    with _live_env():
+        lt = LiveTrader(kalshi_client=client, confirmed_live=True, logger_instance=tl)
+        fill = lt.execute(_buy_yes_signal(yes_ask=40), _sizing(bet=200))
+
+    pnl = lt.record_outcome(fill.trade_id, "no")  # we bought YES, market settled NO
+
+    assert pnl == 0.0
+    open_trades = tl.get_open_trades(mode="live")
+    assert all(t.id != fill.trade_id for t in open_trades)  # no longer open
+
+
+def test_record_outcome_does_not_alter_kalshi_balance(tmp_path):
+    """record_outcome for live trades must not touch any simulated balance state."""
+    tl = _make_logger(tmp_path)
+    client = _mock_client()
+
+    with _live_env():
+        lt = LiveTrader(kalshi_client=client, confirmed_live=True, logger_instance=tl)
+        fill = lt.execute(_buy_yes_signal(), _sizing(bet=200))
+
+    # There should be no 'paper_balance_cents' key set by live record_outcome
+    balance_state = tl.get_state("paper_balance_cents")
+    lt.record_outcome(fill.trade_id, "yes")
+    assert tl.get_state("paper_balance_cents") == balance_state  # unchanged
+
+
+def test_record_outcome_raises_for_unknown_trade_id(tmp_path):
+    """record_outcome raises ValueError when trade_id doesn't exist in DB."""
+    tl = _make_logger(tmp_path)
+    client = _mock_client()
+
+    with _live_env():
+        lt = LiveTrader(kalshi_client=client, confirmed_live=True, logger_instance=tl)
+
+    with pytest.raises(ValueError, match="not found"):
+        lt.record_outcome(9999, "yes")

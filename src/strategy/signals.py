@@ -42,6 +42,18 @@ logger = logging.getLogger(__name__)
 # not something we tune. If Kalshi changes their fee schedule, update here.
 MAKER_FEE_RATE: float = 0.07
 
+# Signal quality filters — applied inside generate_signal() before any trade is emitted.
+#
+# MIN_YES_ASK_CENTS: when yes_ask < this, the market has already priced YES as nearly
+#   impossible. Our model disagreeing at a 1–14¢ price is almost always noise, not edge.
+#   Backtest analysis: BUY_YES at <15¢ had a 3% win rate (–$420 P&L on 0.6% of trades).
+#
+# MAX_EDGE_CAP: edges above 500% are artifacts from tiny price denominators (1–4¢ cost).
+#   The ratio is meaningless at these extremes — the market has already resolved
+#   directionally and we are chasing a near-certain loser or a near-zero payout.
+MIN_YES_ASK_CENTS: int = 15
+MAX_EDGE_CAP: float = 5.0
+
 
 # ---------------------------------------------------------------------------
 # Types
@@ -208,8 +220,15 @@ def generate_signal(
     ev_yes = calculate_ev(p_model, yes_ask_cents)
     ev_no  = calculate_ev_no(p_model, no_ask_cents)
 
-    yes_qualifies = ev_yes.edge >= threshold
-    no_qualifies  = ev_no.edge >= threshold
+    # Filter 1: yes_ask below floor — market has already decided.
+    # Backtest: BUY_YES at <15¢ was a near-certain loser (3% win rate).
+    yes_available = yes_ask_cents >= MIN_YES_ASK_CENTS
+
+    # Filter 2: cap astronomical edge caused by tiny price denominators.
+    # edge > 500% means cost is 1–4¢ and the market has resolved directionally;
+    # the apparent edge is a ratio artifact, not a real opportunity.
+    yes_qualifies = yes_available and threshold <= ev_yes.edge <= MAX_EDGE_CAP
+    no_qualifies  = threshold <= ev_no.edge <= MAX_EDGE_CAP
 
     if yes_qualifies and no_qualifies:
         # Both have edge — pick the higher one. This is very rare and usually
@@ -235,13 +254,22 @@ def generate_signal(
         signal = Signal.HOLD
         chosen_ev = None
 
+    filter_notes = []
+    if not yes_available:
+        filter_notes.append(f"yes_ask={yes_ask_cents}¢ < {MIN_YES_ASK_CENTS}¢ floor")
+    if ev_yes.edge > MAX_EDGE_CAP:
+        filter_notes.append(f"yes_edge={ev_yes.edge:.0%} > {MAX_EDGE_CAP:.0%} cap")
+    if ev_no.edge > MAX_EDGE_CAP:
+        filter_notes.append(f"no_edge={ev_no.edge:.0%} > {MAX_EDGE_CAP:.0%} cap")
+    filter_str = f" [filtered: {'; '.join(filter_notes)}]" if filter_notes else ""
+
     logger.info(
         "generate_signal(%s): p_model=%.3f, p_market_yes=%.3f, "
-        "ev_yes=%.2f¢ (edge=%.3f), ev_no=%.2f¢ (edge=%.3f) → %s",
+        "ev_yes=%.2f¢ (edge=%.3f), ev_no=%.2f¢ (edge=%.3f) → %s%s",
         ticker, p_model, yes_ask_cents / 100,
         ev_yes.ev_cents, ev_yes.edge,
         ev_no.ev_cents, ev_no.edge,
-        signal.value,
+        signal.value, filter_str,
     )
 
     return TradeSignal(

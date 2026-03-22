@@ -18,6 +18,7 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 
+import requests
 import kalshi_python
 from kalshi_python import ApiException
 
@@ -49,6 +50,7 @@ class MarketInfo:
     no_bid: Optional[int]
     no_ask: Optional[int]
     close_time: Optional[str]
+    open_interest: Optional[int] = None   # total contracts traded (if available)
 
 
 @dataclass
@@ -171,6 +173,12 @@ class KalshiClient:
             )
             page = response.markets or []
             for m in page:
+                # open_interest: try common SDK attribute names; falls back to None
+                # if the field is absent (depends on Kalshi SDK version).
+                oi = (
+                    getattr(m, "open_interest", None)
+                    or getattr(m, "volume", None)
+                )
                 markets.append(MarketInfo(
                     ticker=m.ticker or "",
                     event_ticker=m.event_ticker or "",
@@ -183,6 +191,7 @@ class KalshiClient:
                     no_bid=m.no_bid,
                     no_ask=m.no_ask,
                     close_time=str(m.close_time) if m.close_time else None,
+                    open_interest=int(oi) if oi is not None else None,
                 ))
             cursor = response.cursor
             # If there's no cursor or the page was empty, we've reached the end.
@@ -232,6 +241,34 @@ class KalshiClient:
         balance = int(response.balance or 0)
         logger.info("get_balance: %d cents ($%.2f)", balance, balance / 100)
         return balance
+
+    def get_market_result(self, ticker: str) -> Optional[str]:
+        """
+        Return the settlement result for a market ticker.
+
+        Returns 'yes' or 'no' if the market has settled (status 'settled' or
+        'finalized'). Returns None if still open or result cannot be determined.
+
+        Uses raw HTTP instead of the SDK to avoid pydantic rejecting the
+        'finalized' status value that Kalshi returns for resolved markets.
+        Swallows exceptions and returns None so callers can safely iterate
+        over many tickers without one failure stopping the rest.
+        """
+        url = f"{_KALSHI_HOST}/markets/{ticker}"
+        auth = self._client.kalshi_auth
+        headers = auth.create_auth_headers("GET", url)
+        try:
+            resp = requests.get(url, headers=headers, timeout=15)
+            resp.raise_for_status()
+            market = resp.json().get("market") or {}
+            status = (market.get("status") or "").lower()
+            if status in ("settled", "finalized"):
+                result = (market.get("result") or "").lower()
+                return result if result in ("yes", "no") else None
+            return None
+        except Exception as exc:
+            logger.warning("get_market_result(%s): failed — %s", ticker, exc)
+            return None
 
     def create_order(
         self,
@@ -296,6 +333,69 @@ class KalshiClient:
 
         logger.info(
             "create_order: placed %s %s %d×%d¢ → order_id=%s",
+            ticker, side, quantity, price_cents, order.order_id,
+        )
+        return order.order_id
+
+    def create_sell_order(
+        self,
+        ticker: str,
+        side: str,
+        price_cents: int,
+        quantity: int,
+    ) -> str:
+        """
+        Place a limit sell order for an existing position.
+
+        Used by the early-exit logic to close a position before expiry.
+        We sell at the current bid (best price we can get immediately).
+
+        Args:
+            ticker:      Market ticker (e.g. 'KXHIGH-CHI-20240715-73').
+            side:        'YES' or 'NO' — the side we originally bought.
+            price_cents: Limit sell price (the current bid for our side).
+            quantity:    Number of contracts to sell.
+
+        Returns:
+            order_id: Kalshi UUID string for the sell order.
+
+        Raises:
+            ValueError:   if side is not 'YES' or 'NO'.
+            RuntimeError: if the API response has no order_id.
+        """
+        if side not in ("YES", "NO"):
+            raise ValueError(
+                f"create_sell_order: invalid side {side!r}. Must be 'YES' or 'NO'."
+            )
+
+        import kalshi_python
+        if side == "YES":
+            request = kalshi_python.CreateOrderRequest(
+                ticker=ticker,
+                action="sell",
+                type="limit",
+                count=quantity,
+                yes_price=price_cents,
+            )
+        else:
+            request = kalshi_python.CreateOrderRequest(
+                ticker=ticker,
+                action="sell",
+                type="limit",
+                count=quantity,
+                no_price=price_cents,
+            )
+
+        response = _retry(self._portfolio.create_order, request)
+        order = response.order
+        if not order or not order.order_id:
+            raise RuntimeError(
+                f"create_sell_order: API returned no order_id for {ticker} {side} "
+                f"{quantity}×{price_cents}¢."
+            )
+
+        logger.info(
+            "create_sell_order: placed SELL %s %s %d×%d¢ → order_id=%s",
             ticker, side, quantity, price_cents, order.order_id,
         )
         return order.order_id

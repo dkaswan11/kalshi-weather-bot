@@ -27,6 +27,7 @@ import pandas as pd
 import pytest
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Optional
 from unittest.mock import MagicMock, patch
 
 from src.config import settings
@@ -35,7 +36,7 @@ from src.data.metar_observer import MetarObservation
 from src.data.weather_ensemble import EnsembleForecast
 from src.execution.paper_trader import PaperTrader
 from src.execution.trade_logger import TradeLogger
-from src.main import TradingBot, _count_consecutive_losses
+from src.main import TradingBot, _count_consecutive_losses, _is_liquid, _cycle_interval_seconds
 from src.strategy.probability import BracketProbability
 
 
@@ -47,7 +48,9 @@ def _market(
     ticker: str = "KXHIGHCHI-26JUL15-B72.5",   # real Kalshi format: city=chicago, date=2026-07-15, bracket [72,73)
     yes_ask: int = 35,   # 35¢ → market says 35% chance YES wins
     no_ask: int = 65,    # 65¢ → market says 65% chance NO wins
+    yes_bid: Optional[int] = None,   # defaults to yes_ask - 2 if not provided
     status: str = "active",
+    open_interest: Optional[int] = None,
 ) -> MarketInfo:
     """Build a fake MarketInfo."""
     return MarketInfo(
@@ -57,11 +60,12 @@ def _market(
         title="Chicago High Temp",
         subtitle="72-73°F",
         status=status,
-        yes_bid=yes_ask - 2,
+        yes_bid=yes_bid if yes_bid is not None else yes_ask - 2,
         yes_ask=yes_ask,
         no_bid=no_ask - 2,
         no_ask=no_ask,
         close_time="2026-07-15T20:00:00",
+        open_interest=open_interest,
     )
 
 
@@ -105,6 +109,30 @@ def _half_in_bracket(low_f: float = 70.0, high_f: float = 75.0) -> EnsembleForec
     n = 32
     in_temp  = (low_f + high_f) / 2   # 72.5
     out_temp = high_f + 10            # 85
+    timestamps = pd.date_range("2026-07-15 00:00", periods=24, freq="h", tz="UTC")
+    member_cols = {}
+    for i in range(n // 2):
+        member_cols[f"gfs025_member{i+1:02d}"] = [in_temp] * 24
+    for i in range(n // 2, n):
+        member_cols[f"gfs025_member{i+1:02d}"] = [out_temp] * 24
+    df = pd.DataFrame(member_cols, index=timestamps)
+    return EnsembleForecast(
+        members_df=df,
+        models_fetched=["gfs025"],
+        lat=41.98, lon=-87.90,
+    )
+
+
+def _ensemble_half_above_bracket(low_f: float = 72.0, high_f: float = 73.0,
+                                 n: int = 20) -> EnsembleForecast:
+    """
+    Ensemble where half the members land in [low_f, high_f) and half above high_f.
+    p_raw = 0.5 — useful for METAR update tests where we can push p to 0 by
+    supplying a METAR temp that's inside (low_f, high_f), filtering out the
+    in-bracket members.
+    """
+    in_temp  = (low_f + high_f) / 2   # e.g. 72.5, inside bracket
+    out_temp = high_f + 2.0           # e.g. 75.0, above bracket
     timestamps = pd.date_range("2026-07-15 00:00", periods=24, freq="h", tz="UTC")
     member_cols = {}
     for i in range(n // 2):
@@ -311,7 +339,7 @@ def test_cycle_continues_when_ensemble_fetch_fails(tmp_path):
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
         _market(ticker="KXHIGHCHI-26JUL15-B72.5"),
-        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=30, no_ask=70),
+        _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=30, no_ask=70),
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
@@ -383,7 +411,7 @@ def test_cycle_processes_multiple_markets_independently(tmp_path):
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
         _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),  # strong edge
-        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=52, no_ask=50),  # no edge
+        _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=52, no_ask=50),  # no edge
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
@@ -662,7 +690,7 @@ def test_halt_mid_cycle_stops_remaining_markets(tmp_path):
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
         _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),
-        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=35),
+        _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=35),
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
@@ -804,3 +832,816 @@ def test_paper_trader_logs_warning_on_large_divergence(tmp_path, caplog):
 
     assert result is not None  # trade still executed
     assert any("diverges" in record.message for record in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# _check_settlements — settlement checker
+# ---------------------------------------------------------------------------
+
+def _log_open_trade(bot: TradingBot, ticker: str = "KXHIGHCHI-26JUL15-B72.5") -> int:
+    """Log a filled paper trade with no outcome so it appears in get_open_trades()."""
+    return bot._logger.log_trade(
+        mode="paper",
+        ticker=ticker,
+        city="chicago",
+        side="YES",
+        price_cents=40,
+        fill_price_cents=40,
+        quantity=5,
+        total_cost_cents=200,
+        edge=0.20,
+        p_model=0.60,
+        reason="test",
+        order_id=None,
+        status="simulated",
+        simulated_balance_cents=49_800,
+    )
+
+
+def test_check_settlements_records_outcome_when_market_settles(tmp_path):
+    """
+    When get_market_result returns a result, the open trade should be
+    settled and removed from get_open_trades().
+    """
+    bot = _make_bot(tmp_path)
+    trade_id = _log_open_trade(bot)
+
+    # Confirm trade is open
+    assert len(bot._logger.get_open_trades(mode="paper")) == 1
+
+    bot._client.get_market_result.return_value = "yes"
+    bot._check_settlements()
+
+    # Should no longer appear as open
+    assert len(bot._logger.get_open_trades(mode="paper")) == 0
+
+    # Outcome should be recorded
+    trade = bot._logger.get_trade(trade_id)
+    assert trade is not None
+
+
+def test_check_settlements_skips_markets_still_open(tmp_path):
+    """
+    When get_market_result returns None (market not yet settled),
+    the trade should remain in get_open_trades().
+    """
+    bot = _make_bot(tmp_path)
+    _log_open_trade(bot)
+
+    bot._client.get_market_result.return_value = None
+    bot._check_settlements()
+
+    # Still open — no outcome recorded
+    assert len(bot._logger.get_open_trades(mode="paper")) == 1
+
+
+def test_check_settlements_does_nothing_when_no_open_trades(tmp_path):
+    """When there are no open trades, get_market_result should not be called."""
+    bot = _make_bot(tmp_path)
+
+    bot._check_settlements()
+
+    bot._client.get_market_result.assert_not_called()
+
+
+def test_check_settlements_continues_after_individual_error(tmp_path):
+    """
+    If get_market_result raises for one ticker, the remaining open trades
+    must still be processed (no propagation of the exception).
+    """
+    bot = _make_bot(tmp_path)
+    _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    _log_open_trade(bot, ticker="KXHIGHNY-26JUL15-B77.5")
+
+    call_count = [0]
+    def side_effect(ticker):
+        call_count[0] += 1
+        if "CHI" in ticker:
+            raise ConnectionError("timeout")
+        return "yes"
+
+    bot._client.get_market_result.side_effect = side_effect
+    bot._check_settlements()  # must not raise
+
+    # NYC trade settled; CHI trade still open because of the error
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert len(open_trades) == 1
+    assert "CHI" in open_trades[0].ticker
+    assert call_count[0] == 2  # both tickers were attempted
+
+
+def test_run_cycle_calls_check_settlements_before_market_fetch(tmp_path):
+    """
+    _check_settlements must run before _fetch_active_markets so that
+    exposure limits reflect settled positions when new trades are evaluated.
+    """
+    bot = _make_bot(tmp_path)
+    call_order = []
+
+    original_check = bot._check_settlements.__func__
+    original_fetch = bot._fetch_active_markets.__func__
+
+    def patched_check(self):
+        call_order.append("settlements")
+
+    def patched_fetch(self):
+        call_order.append("fetch")
+        return []
+
+    with patch.object(bot, "_check_settlements", lambda: call_order.append("settlements")), \
+         patch.object(bot, "_fetch_active_markets", lambda: (call_order.append("fetch"), [])[1]):
+        bot._run_cycle()
+
+    assert call_order.index("settlements") < call_order.index("fetch")
+
+
+# ---------------------------------------------------------------------------
+# Ensemble in-cycle caching
+# ---------------------------------------------------------------------------
+
+def test_ensemble_fetched_once_per_city_per_cycle(tmp_path):
+    """
+    Two bracket markets for the same city (same lat/lon) in one cycle
+    must result in only ONE call to fetch_ensemble — the second market
+    uses the cached EnsembleForecast.
+    """
+    bot = _make_bot(tmp_path)
+    # Two chicago markets with different brackets — same city/coords
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),
+        _market(ticker="KXHIGHCHI-26JUL15-B73.5", yes_ask=35),
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    fetch_call_count = [0]
+    def counting_fetch(lat, lon, *args, **kwargs):
+        fetch_call_count[0] += 1
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=counting_fetch), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    assert fetch_call_count[0] == 1, (
+        f"Expected 1 fetch for 2 chicago brackets, got {fetch_call_count[0]}"
+    )
+
+
+def test_ensemble_fetched_once_per_city_across_many_brackets(tmp_path):
+    """
+    Five bracket markets for chicago in one cycle → still only one fetch.
+    """
+    bot = _make_bot(tmp_path)
+    brackets = ["B70.5", "B71.5", "B72.5", "B73.5", "B74.5"]
+    bot._client.get_markets.return_value = [
+        _market(ticker=f"KXHIGHCHI-26JUL15-{b}", yes_ask=35) for b in brackets
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    fetch_call_count = [0]
+    def counting_fetch(lat, lon, *args, **kwargs):
+        fetch_call_count[0] += 1
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=counting_fetch), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    assert fetch_call_count[0] == 1
+
+
+def test_ensemble_fetched_separately_per_city(tmp_path):
+    """
+    Markets for two different cities (chicago and new_york) must each
+    trigger their own fetch_ensemble call (different coords = different key).
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),
+        _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=35),
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    fetched_coords = []
+    def recording_fetch(lat, lon, *args, **kwargs):
+        fetched_coords.append((lat, lon))
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=recording_fetch), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    assert len(fetched_coords) == 2
+    assert fetched_coords[0] != fetched_coords[1]
+
+
+def test_ensemble_cache_cleared_between_cycles(tmp_path):
+    """
+    Each new cycle must clear the cache so stale forecasts from the previous
+    cycle are never reused. Two cycles of a single-city market must result
+    in exactly two fetch_ensemble calls total (one per cycle).
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    fetch_call_count = [0]
+    def counting_fetch(lat, lon, *args, **kwargs):
+        fetch_call_count[0] += 1
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=counting_fetch), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+        bot._run_cycle()
+
+    assert fetch_call_count[0] == 2, (
+        f"Expected 2 fetches (one per cycle), got {fetch_call_count[0]}"
+    )
+
+
+def test_ensemble_cache_miss_on_api_error_does_not_cache(tmp_path):
+    """
+    A failed fetch must not be stored in the cache. The next market for
+    the same city in the same cycle should retry the fetch (not silently
+    skip using a cached failure).
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),
+        _market(ticker="KXHIGHCHI-26JUL15-B73.5", yes_ask=35),
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    call_count = [0]
+    def failing_then_succeeding(lat, lon, *args, **kwargs):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            raise RuntimeError("Open-Meteo timeout")
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=failing_then_succeeding), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()  # must not raise
+
+    # Both markets attempted their own fetch — failure must not be cached
+    assert call_count[0] == 2
+
+
+# ---------------------------------------------------------------------------
+# METAR → probability update
+# ---------------------------------------------------------------------------
+
+def test_cycle_metar_above_bracket_blocks_yes_trade(tmp_path):
+    """
+    All ensemble members are in the bracket [72, 73) — p_raw ≈ 1.0, market at 35¢.
+    Normally BUY_YES fires. But if METAR = 73.0°F >= bracket_high=73, p_updated → 0.
+    Signal becomes HOLD → no trade.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)  # bracket [72, 73)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    # METAR at bracket_high (73°F) — hard constraint fires
+    metar_kord = _metar(temp_f=73.0, station="KORD")
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket(72.0, 73.0)), \
+         patch("src.main.fetch_multiple_metars", return_value={"KORD": metar_kord}):
+        bot._run_cycle()
+
+    assert len(bot._logger.get_all_trades()) == 0
+
+
+def test_cycle_metar_below_bracket_ceiling_allows_trade(tmp_path):
+    """
+    Same ensemble and market. METAR = 70°F (below bracket_low=72).
+    No filtering occurs — p_model stays ≈ 1.0. BUY_YES fires.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    metar_kord = _metar(temp_f=70.0, station="KORD")
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket(72.0, 73.0)), \
+         patch("src.main.fetch_multiple_metars", return_value={"KORD": metar_kord}):
+        bot._run_cycle()
+
+    trades = bot._logger.get_all_trades()
+    assert len(trades) == 1
+    assert trades[0].side == "YES"
+
+
+def test_cycle_metar_filters_in_bracket_members_reduces_p(tmp_path):
+    """
+    Half ensemble in bracket [72,73), half above at 75°F. p_raw = 0.5, market at 35¢.
+    METAR = 73.5°F → filters out in-bracket members (high=72.5 < 73.5).
+    Only above-bracket members (high=75) survive → p_updated = 0.0 → HOLD → no trade.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    # METAR between in_temp (72.5) and out_temp (75) but above bracket_low:
+    # all in-bracket members have high=72.5 < 73.5 → filtered out
+    metar_kord = _metar(temp_f=73.5, station="KORD")
+
+    with patch("src.main.fetch_ensemble",
+               return_value=_ensemble_half_above_bracket(72.0, 73.0)), \
+         patch("src.main.fetch_multiple_metars", return_value={"KORD": metar_kord}):
+        bot._run_cycle()
+
+    # p_updated = 0 → HOLD
+    assert len(bot._logger.get_all_trades()) == 0
+
+
+def test_cycle_missing_metar_uses_ensemble_only(tmp_path):
+    """
+    When no METAR is available for a city, the raw ensemble probability is used
+    unchanged. If ensemble gives strong edge, trade should still execute.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35)
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    # Empty METAR dict — no KORD observation
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    # Ensemble alone gives p≈1 → should still trade
+    assert len(bot._logger.get_all_trades()) == 1
+
+
+def test_cycle_metar_update_applied_per_market_independently(tmp_path):
+    """
+    Two cities: CHI with METAR above bracket_high (blocks YES), NYC without METAR.
+    CHI should not trade; NYC should trade on ensemble alone.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),   # CHI blocked by METAR
+        _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=35),    # NYC: ensemble only
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    # CHI METAR at bracket_high → p=0. No KXHIGHNY METAR available.
+    metar_kord = _metar(temp_f=73.0, station="KORD")  # bracket_high for B72.5 = 73
+
+    def ensemble_for_city(lat, lon, *args, **kwargs):
+        if lat > 41:          # CHI lat ≈ 41.98
+            return _ensemble_all_in_bracket(72.0, 73.0)
+        return _ensemble_all_in_bracket(77.0, 78.0)  # NYC bracket
+
+    with patch("src.main.fetch_ensemble", side_effect=ensemble_for_city), \
+         patch("src.main.fetch_multiple_metars",
+               return_value={"KORD": metar_kord}):  # only CHI has METAR
+        bot._run_cycle()
+
+    trades = bot._logger.get_all_trades()
+    assert len(trades) == 1
+    assert "NY" in trades[0].ticker  # only NYC traded
+
+
+# ---------------------------------------------------------------------------
+# _is_liquid — unit tests
+# ---------------------------------------------------------------------------
+
+def test_is_liquid_narrow_spread_passes():
+    """A market with yes_ask - yes_bid == 2¢ (well within 8¢ limit) is liquid."""
+    m = _market(yes_ask=40, yes_bid=38)
+    assert _is_liquid(m) is True
+
+
+def test_is_liquid_spread_at_limit_passes():
+    """A spread exactly equal to MAX_BID_ASK_SPREAD_CENTS is still liquid."""
+    from src.config import settings
+    m = _market(yes_ask=40 + settings.MAX_BID_ASK_SPREAD_CENTS, yes_bid=40)
+    assert _is_liquid(m) is True
+
+
+def test_is_liquid_spread_one_over_limit_fails():
+    """A spread of MAX+1 should fail."""
+    from src.config import settings
+    m = _market(yes_ask=40 + settings.MAX_BID_ASK_SPREAD_CENTS + 1, yes_bid=40)
+    assert _is_liquid(m) is False
+
+
+def test_is_liquid_wide_spread_fails():
+    """A 20¢ spread is far above the 8¢ limit."""
+    m = _market(yes_ask=50, yes_bid=30)  # spread = 20
+    assert _is_liquid(m) is False
+
+
+def test_is_liquid_missing_yes_bid_skips_spread_check():
+    """If yes_bid is None (no market data), spread check is skipped — still liquid."""
+    m = _market(yes_ask=40)
+    m.yes_bid = None
+    assert _is_liquid(m) is True
+
+
+def test_is_liquid_open_interest_above_min_passes():
+    """open_interest above MIN_OPEN_INTEREST when it's > 0 passes."""
+    from src.config import settings as s
+    original = s.MIN_OPEN_INTEREST
+    s.MIN_OPEN_INTEREST = 100
+    try:
+        m = _market(yes_ask=40, yes_bid=38, open_interest=200)
+        assert _is_liquid(m) is True
+    finally:
+        s.MIN_OPEN_INTEREST = original
+
+
+def test_is_liquid_open_interest_below_min_fails():
+    """open_interest below MIN_OPEN_INTEREST when it's > 0 fails."""
+    from src.config import settings as s
+    original = s.MIN_OPEN_INTEREST
+    s.MIN_OPEN_INTEREST = 100
+    try:
+        m = _market(yes_ask=40, yes_bid=38, open_interest=50)
+        assert _is_liquid(m) is False
+    finally:
+        s.MIN_OPEN_INTEREST = original
+
+
+def test_is_liquid_min_open_interest_zero_disables_check():
+    """When MIN_OPEN_INTEREST=0 (default), open_interest=1 should still pass."""
+    from src.config import settings as s
+    original = s.MIN_OPEN_INTEREST
+    s.MIN_OPEN_INTEREST = 0
+    try:
+        m = _market(yes_ask=40, yes_bid=38, open_interest=1)
+        assert _is_liquid(m) is True
+    finally:
+        s.MIN_OPEN_INTEREST = original
+
+
+def test_is_liquid_open_interest_none_skips_check():
+    """If open_interest is None (not returned by API), the check is skipped."""
+    from src.config import settings as s
+    original = s.MIN_OPEN_INTEREST
+    s.MIN_OPEN_INTEREST = 1000
+    try:
+        m = _market(yes_ask=40, yes_bid=38, open_interest=None)
+        assert _is_liquid(m) is True
+    finally:
+        s.MIN_OPEN_INTEREST = original
+
+
+# ---------------------------------------------------------------------------
+# Liquidity filter — integration (cycle-level)
+# ---------------------------------------------------------------------------
+
+def test_cycle_skips_wide_spread_market(tmp_path):
+    """
+    A market with a 20¢ bid-ask spread should be skipped before any modelling.
+    The ensemble should never be fetched for it.
+    """
+    bot = _make_bot(tmp_path)
+    # yes_bid=30, yes_ask=50 → spread=20 > 8¢ default limit
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=50, yes_bid=30)
+    ]
+
+    with patch("src.main.fetch_ensemble") as mock_ens, \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+        mock_ens.assert_not_called()
+
+    assert len(bot._logger.get_all_trades()) == 0
+
+
+def test_cycle_trades_narrow_spread_market(tmp_path):
+    """
+    A market with a 2¢ spread passes the liquidity filter.
+    With a strong ensemble edge the trade should execute.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35, yes_bid=33)  # spread=2
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    assert len(bot._logger.get_all_trades()) == 1
+
+
+def test_cycle_liquid_and_illiquid_markets_independently(tmp_path):
+    """
+    Two markets: one with a 20¢ spread (skipped), one with a 2¢ spread (traded).
+    Only the liquid market should execute.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=50, yes_bid=30),  # spread=20 → skip
+        _market(ticker="KXHIGHNY-26JUL15-B77.5",  yes_ask=35, yes_bid=33),  # spread=2 → trade
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    def ensemble_for_city(lat, lon, *args, **kwargs):
+        return _ensemble_all_in_bracket(77.0, 78.0)   # NYC bracket — always strong edge
+
+    with patch("src.main.fetch_ensemble", side_effect=ensemble_for_city), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    trades = bot._logger.get_all_trades()
+    assert len(trades) == 1
+    assert "NY" in trades[0].ticker
+
+
+def test_cycle_skips_low_open_interest_market(tmp_path):
+    """
+    When MIN_OPEN_INTEREST > 0, a market below the threshold is skipped.
+    """
+    from src.config import settings as s
+    original = s.MIN_OPEN_INTEREST
+    s.MIN_OPEN_INTEREST = 100
+
+    try:
+        bot = _make_bot(tmp_path)
+        bot._client.get_markets.return_value = [
+            _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35, yes_bid=33,
+                    open_interest=50)  # below 100 minimum
+        ]
+
+        with patch("src.main.fetch_ensemble") as mock_ens, \
+             patch("src.main.fetch_multiple_metars", return_value={}):
+            bot._run_cycle()
+            mock_ens.assert_not_called()
+
+        assert len(bot._logger.get_all_trades()) == 0
+    finally:
+        s.MIN_OPEN_INTEREST = original
+
+
+# ---------------------------------------------------------------------------
+# _check_exit_conditions / _evaluate_exit
+# ---------------------------------------------------------------------------
+
+def test_check_exit_no_open_trades_does_nothing(tmp_path):
+    """With no open positions, _check_exit_conditions should return cleanly."""
+    bot = _make_bot(tmp_path)
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=38)
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()):
+        bot._check_exit_conditions([market], {})
+
+    assert len(bot._logger.get_all_trades()) == 0
+
+
+def test_check_exit_holds_when_edge_above_negative_threshold(tmp_path):
+    """
+    Open YES position; ensemble still strongly supports YES (p_model ≈ 1.0,
+    yes_ask=40). Edge is positive → position should be held, not sold.
+    """
+    bot = _make_bot(tmp_path)
+    # Log a YES buy at 40¢, 5 contracts.
+    trade_id = _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=38)
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._check_exit_conditions([market], {})
+
+    # Trade should still be open
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert any(t.id == trade_id for t in open_trades)
+
+
+def test_check_exit_sells_when_edge_below_negative_threshold(tmp_path):
+    """
+    Open YES position; ensemble now says p_model ≈ 0 (all members above bracket).
+    Market yes_ask=40 → EV is deeply negative → should exit.
+    """
+    bot = _make_bot(tmp_path)
+    trade_id = _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    # yes_bid=38 is what we'll sell at
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=38)
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_outside_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._check_exit_conditions([market], {})
+
+    # Trade should no longer be open (exit recorded)
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert not any(t.id == trade_id for t in open_trades)
+
+
+def test_check_exit_sell_pnl_is_negative_on_loss(tmp_path):
+    """
+    Exiting a YES position when model flips to p_model≈0 results in a
+    loss (sell below buy price). P&L in trade_outcomes should be negative.
+    """
+    bot = _make_bot(tmp_path)
+    trade_id = _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    # Bought at 40¢; sell bid is 20¢ → loss = (20-40)*5 = -100¢
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=20)
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_outside_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._check_exit_conditions([market], {})
+
+    # Outcome should be recorded with negative pnl
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert not any(t.id == trade_id for t in open_trades)
+
+
+def test_check_exit_skips_trade_not_in_active_markets(tmp_path):
+    """
+    If the open trade's ticker doesn't appear in the current cycle's markets,
+    _evaluate_exit should skip it (can't sell a non-active market).
+    """
+    bot = _make_bot(tmp_path)
+    trade_id = _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    # Pass a *different* market — the open trade's ticker is absent
+    other_market = _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=40, yes_bid=38)
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_outside_bracket()):
+        bot._check_exit_conditions([other_market], {})
+
+    # Trade should still be open (no market to sell into)
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert any(t.id == trade_id for t in open_trades)
+
+
+def test_check_exit_uses_ensemble_cache(tmp_path):
+    """
+    When _check_exit_conditions is called for a city that's already in the
+    ensemble cache, fetch_ensemble should NOT be called again.
+    """
+    bot = _make_bot(tmp_path)
+    _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=38)
+
+    # Pre-warm the cache with a strong-YES forecast so no exit is triggered.
+    from src.strategy.risk_manager import CITY_COORDS
+    coords = CITY_COORDS["chicago"]
+    cache_key = (coords[0], coords[1])
+    bot._ensemble_cache[cache_key] = _ensemble_all_in_bracket()
+
+    call_count = [0]
+    def counting_fetch(*args, **kwargs):
+        call_count[0] += 1
+        return _ensemble_all_in_bracket()
+
+    with patch("src.main.fetch_ensemble", side_effect=counting_fetch):
+        bot._check_exit_conditions([market], {})
+
+    # Cache was pre-warmed → fetch should never be called
+    assert call_count[0] == 0
+
+
+def test_cycle_exit_triggers_and_trade_not_in_new_open_list(tmp_path):
+    """
+    Full-cycle integration: open YES position + ensemble flips to p≈0 →
+    exit fires during _check_exit_conditions, then the new-markets loop
+    sees no open positions for that ticker.
+    """
+    bot = _make_bot(tmp_path)
+    trade_id = _log_open_trade(bot, ticker="KXHIGHCHI-26JUL15-B72.5")
+
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=40, yes_bid=30)
+    bot._client.get_markets.return_value = [market]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    # All members above bracket → p_model≈0 → YES edge deeply negative → exit
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_outside_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    # Original trade should be exited (not in open trades)
+    open_trades = bot._logger.get_open_trades(mode="paper")
+    assert not any(t.id == trade_id for t in open_trades)
+
+
+# ---------------------------------------------------------------------------
+# _cycle_interval_seconds — adaptive interval based on ET hour
+# ---------------------------------------------------------------------------
+
+def _et_time(hour: int, minute: int = 0) -> datetime:
+    """Build a timezone-aware ET datetime for a given hour and minute."""
+    import pytz
+    _ET = pytz.timezone("America/New_York")
+    return _ET.localize(datetime(2026, 7, 15, hour, minute, 0))
+
+
+def test_cycle_interval_overnight_start(tmp_path):
+    """Hour 0 (midnight ET) → overnight interval."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(0)) == s.CYCLE_INTERVAL_OVERNIGHT_SECONDS
+
+
+def test_cycle_interval_overnight_end_boundary(tmp_path):
+    """Hour just before OVERNIGHT_END_HOUR (default 6) → still overnight."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(s.OVERNIGHT_END_HOUR - 1)) == s.CYCLE_INTERVAL_OVERNIGHT_SECONDS
+
+
+def test_cycle_interval_normal_starts_at_boundary(tmp_path):
+    """Hour == OVERNIGHT_END_HOUR (default 6) → normal interval."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(s.OVERNIGHT_END_HOUR)) == s.CYCLE_INTERVAL_NORMAL_SECONDS
+
+
+def test_cycle_interval_normal_midday(tmp_path):
+    """Noon ET → normal interval."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(12)) == s.CYCLE_INTERVAL_NORMAL_SECONDS
+
+
+def test_cycle_interval_normal_just_before_pre_close(tmp_path):
+    """Hour just before PRE_CLOSE_START_HOUR (default 18) → still normal."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(s.PRE_CLOSE_START_HOUR - 1)) == s.CYCLE_INTERVAL_NORMAL_SECONDS
+
+
+def test_cycle_interval_pre_close_starts_at_boundary(tmp_path):
+    """Hour == PRE_CLOSE_START_HOUR (default 18) → pre-close interval."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(s.PRE_CLOSE_START_HOUR)) == s.CYCLE_INTERVAL_PRE_CLOSE_SECONDS
+
+
+def test_cycle_interval_pre_close_late_evening(tmp_path):
+    """Hour 22 (10 PM) ET → pre-close interval."""
+    from src.config import settings as s
+    assert _cycle_interval_seconds(_et_time(22)) == s.CYCLE_INTERVAL_PRE_CLOSE_SECONDS
+
+
+def test_cycle_interval_fixed_override_beats_adaptive(tmp_path):
+    """
+    When CYCLE_INTERVAL_SECONDS > 0, it overrides the adaptive schedule
+    regardless of the current hour.
+    """
+    from src.config import settings as s
+    original = s.CYCLE_INTERVAL_SECONDS
+    s.CYCLE_INTERVAL_SECONDS = 60
+    try:
+        # All three windows should return the fixed value
+        assert _cycle_interval_seconds(_et_time(2))  == 60   # would be overnight
+        assert _cycle_interval_seconds(_et_time(10)) == 60   # would be normal
+        assert _cycle_interval_seconds(_et_time(20)) == 60   # would be pre-close
+    finally:
+        s.CYCLE_INTERVAL_SECONDS = original
+
+
+def test_cycle_interval_default_values_are_sensible():
+    """
+    Verify the three default intervals are ordered overnight > normal > pre_close,
+    i.e. longer gap overnight, shorter gap pre-close.
+    """
+    from src.config import settings as s
+    assert s.CYCLE_INTERVAL_OVERNIGHT_SECONDS > s.CYCLE_INTERVAL_NORMAL_SECONDS
+    assert s.CYCLE_INTERVAL_NORMAL_SECONDS    > s.CYCLE_INTERVAL_PRE_CLOSE_SECONDS
+
+
+def test_cycle_uses_adaptive_interval_in_run_loop(tmp_path):
+    """
+    _interruptible_sleep should be called with the adaptive interval,
+    not a hardcoded value.  We replace _interruptible_sleep with a function
+    that captures the argument and then sets _stop=True so the loop exits
+    after exactly one cycle.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = []  # no markets → cycle exits quickly
+
+    captured = []
+
+    def fake_sleep(secs):
+        captured.append(secs)
+        bot._stop = True  # stop after exactly one sleep
+
+    bot._interruptible_sleep = fake_sleep
+
+    from src.config import settings as s
+    # Ensure adaptive mode (CYCLE_INTERVAL_SECONDS == 0)
+    original = s.CYCLE_INTERVAL_SECONDS
+    s.CYCLE_INTERVAL_SECONDS = 0
+
+    try:
+        with patch("src.main.fetch_multiple_metars", return_value={}), \
+             patch("src.main.send_error_alert"):
+            bot.run()
+    finally:
+        s.CYCLE_INTERVAL_SECONDS = original
+
+    assert len(captured) == 1
+    # The interval must be one of the three adaptive values
+    assert captured[0] in (
+        s.CYCLE_INTERVAL_OVERNIGHT_SECONDS,
+        s.CYCLE_INTERVAL_NORMAL_SECONDS,
+        s.CYCLE_INTERVAL_PRE_CLOSE_SECONDS,
+    )

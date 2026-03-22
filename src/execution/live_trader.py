@@ -41,7 +41,8 @@ from typing import Optional
 
 from src.config import settings
 from src.data.kalshi_client import KalshiClient, Orderbook
-from src.execution.paper_trader import FillResult, _validate_signal_and_sizing, _build_reason
+from src.execution.paper_trader import FillResult, SellResult, _validate_signal_and_sizing, _build_reason
+from src.strategy.signals import MAKER_FEE_RATE
 from src.execution.trade_logger import TradeLogger
 from src.strategy.signals import TradeSignal
 from src.strategy.position_sizer import SizingResult
@@ -205,6 +206,127 @@ class LiveTrader:
             balance_after_cents=None,  # live balance is tracked by Kalshi, not us
             edge=signal.ev.edge,       # type: ignore[union-attr]
             p_model=signal.p_model,
+        )
+
+    def record_outcome(self, trade_id: int, market_result: str) -> float:
+        """
+        Record the settlement outcome of a live trade in the DB.
+
+        Does NOT update account balance — Kalshi credits/debits the real
+        account automatically on settlement. This method exists solely to
+        keep our DB in sync so risk checks (daily P&L, consecutive losses,
+        open exposure) reflect settled positions correctly.
+
+        Args:
+            trade_id:      The trade_id returned by execute().
+            market_result: 'yes' or 'no' — how the Kalshi market settled.
+
+        Returns:
+            Net P&L in cents (positive = profit, informational only).
+        """
+        trade = self._logger.get_trade(trade_id)
+        if trade is None:
+            raise ValueError(f"record_outcome: trade_id {trade_id} not found in DB.")
+
+        side   = trade.side.lower()
+        result = market_result.lower()
+        won    = (side == result)
+
+        fill_price = (
+            trade.fill_price_cents
+            if trade.fill_price_cents is not None
+            else trade.price_cents
+        )
+        if won:
+            gross_win = (100 - fill_price) * trade.quantity
+            pnl = gross_win * (1 - MAKER_FEE_RATE)
+        else:
+            pnl = 0.0
+
+        self._logger.log_outcome(trade_id, result, won, pnl)
+
+        logger.info(
+            "LiveTrader OUTCOME: [%d] %s %s → %s | %s | P&L=%.2f¢",
+            trade_id, trade.ticker, side, result,
+            "WON" if won else "LOST", pnl,
+        )
+        return pnl
+
+    def sell_position(
+        self,
+        trade_id: int,
+        current_bid_cents: int,
+    ) -> SellResult:
+        """
+        Exit an open live position by placing a sell limit order.
+
+        Write-before-order discipline: logs the exit to SQLite after the
+        sell order is confirmed by Kalshi. If the order fails, the DB is
+        NOT updated — the position remains open and the error is re-raised
+        so the caller can log it and skip this position this cycle.
+
+        Args:
+            trade_id:          SQLite ID of the original buy trade.
+            current_bid_cents: Current bid price for our side.
+
+        Returns:
+            SellResult with proceeds and P&L.
+
+        Raises:
+            ValueError:  if trade_id is not found in the DB.
+            Exception:   re-raised from create_sell_order on API failure.
+        """
+        trade = self._logger.get_trade(trade_id)
+        if trade is None:
+            raise ValueError(f"sell_position: trade_id {trade_id} not found in DB.")
+
+        side      = trade.side
+        quantity  = trade.quantity
+        buy_price = (
+            trade.fill_price_cents
+            if trade.fill_price_cents is not None
+            else trade.price_cents
+        )
+        proceeds = current_bid_cents * quantity
+        pnl      = float((current_bid_cents - buy_price) * quantity)
+
+        logger.info(
+            "LiveTrader: SELLING [%d] %s %s %d×%d¢ (buy=%d¢, P&L=%.2f¢)",
+            trade_id, trade.ticker, side, quantity, current_bid_cents, buy_price, pnl,
+        )
+
+        # Place the sell order — re-raise on failure so the position stays open.
+        try:
+            order_id = self._client.create_sell_order(
+                ticker=trade.ticker,
+                side=side,
+                price_cents=current_bid_cents,
+                quantity=quantity,
+            )
+        except Exception as exc:
+            logger.error(
+                "LiveTrader: sell order FAILED for trade_id=%d: %s", trade_id, exc
+            )
+            raise
+
+        # Order placed — record the exit in DB.
+        self._logger.log_exit(trade_id, current_bid_cents, pnl)
+
+        logger.info(
+            "LiveTrader SOLD: [%d] %s %s %d×%d¢ P&L=%.2f¢ | order_id=%s",
+            trade_id, trade.ticker, side, quantity, current_bid_cents, pnl, order_id,
+        )
+
+        return SellResult(
+            trade_id=trade_id,
+            ticker=trade.ticker,
+            side=side,
+            sell_price_cents=current_bid_cents,
+            quantity=quantity,
+            proceeds_cents=proceeds,
+            pnl_cents=pnl,
+            mode=_LIVE_MODE,
+            order_id=order_id,
         )
 
     # ------------------------------------------------------------------

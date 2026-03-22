@@ -221,6 +221,30 @@ class TradeLogger:
                 (status, order_id, fill_price_cents, trade_id),
             )
 
+    def log_exit(
+        self,
+        trade_id: int,
+        sell_price_cents: int,
+        pnl_cents: float,
+    ) -> None:
+        """
+        Record an early exit (sell before expiry).
+
+        Marks the trade as 'exited' in both tables so it disappears from
+        get_open_trades() and its P&L is included in daily_pnl_cents.
+
+        Unlike log_outcome() — which records a market settlement result
+        ('yes'/'no') — this records result='exited' so it's distinguishable
+        in analytics. won is derived from pnl_cents > 0.
+        """
+        won = pnl_cents > 0
+        self.log_outcome(trade_id, "exited", won=won, pnl_cents=pnl_cents)
+        self.update_trade_status(
+            trade_id,
+            status="exited",
+            fill_price_cents=sell_price_cents,
+        )
+
     def log_outcome(
         self,
         trade_id: int,

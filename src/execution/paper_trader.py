@@ -82,6 +82,25 @@ class FillResult:
     p_model: float
 
 
+@dataclass
+class SellResult:
+    """
+    Result of an early exit (selling an open position before expiry).
+
+    Both paper_trader and live_trader return this same type so callers
+    don't need to branch on mode.
+    """
+    trade_id: int              # SQLite row ID of the original buy trade
+    ticker: str
+    side: str                  # original side we bought ('YES' or 'NO')
+    sell_price_cents: int      # price per contract at sell time (the bid)
+    quantity: int
+    proceeds_cents: int        # sell_price_cents * quantity
+    pnl_cents: float           # (sell_price - buy_price) * quantity (negative = loss)
+    mode: str                  # 'paper' or 'live'
+    order_id: Optional[str]    # None for paper, Kalshi order_id for live
+
+
 # ---------------------------------------------------------------------------
 # Paper trader
 # ---------------------------------------------------------------------------
@@ -255,6 +274,74 @@ class PaperTrader:
             "WON" if won else "LOST", pnl,
         )
         return pnl
+
+    def sell_position(
+        self,
+        trade_id: int,
+        current_bid_cents: int,
+    ) -> SellResult:
+        """
+        Exit an open position early by simulating a sell at current_bid_cents.
+
+        Called when the exit checker determines the position's edge has fallen
+        below -MIN_EDGE_THRESHOLD (i.e., the probability model has turned
+        strongly against us and we'd do better cutting the loss now).
+
+        Balance accounting:
+          At buy time:  balance -= fill_price * quantity  (cash locked in position)
+          At sell time: balance += current_bid * quantity  (proceeds returned)
+          Net P&L:      (sell_price - buy_price) * quantity  (negative = loss)
+
+        Args:
+            trade_id:          SQLite ID of the original buy trade.
+            current_bid_cents: Current bid price for our side (what we can sell at).
+
+        Returns:
+            SellResult with P&L and updated position details.
+
+        Raises:
+            ValueError: if trade_id is not found in the DB.
+        """
+        trade = self._logger.get_trade(trade_id)
+        if trade is None:
+            raise ValueError(f"sell_position: trade_id {trade_id} not found in DB.")
+
+        buy_price = (
+            trade.fill_price_cents
+            if trade.fill_price_cents is not None
+            else trade.price_cents
+        )
+        quantity  = trade.quantity
+        proceeds  = current_bid_cents * quantity
+        pnl       = float((current_bid_cents - buy_price) * quantity)
+        old_balance = self.balance_cents
+        new_balance = old_balance + proceeds
+
+        # Write exit record BEFORE updating balance — same write-first discipline
+        # as buy execution. If the process crashes after log_exit but before
+        # set_state, the DB reflects the exit and the balance is slightly off —
+        # far better than the reverse (balance updated but trade still looks open).
+        self._logger.log_exit(trade_id, current_bid_cents, pnl)
+        self._logger.set_state(_BALANCE_STATE_KEY, str(new_balance))
+
+        logger.info(
+            "PaperTrader SELL: [%d] %s %s %d×%d¢ proceeds=%d¢ P&L=%.2f¢ | "
+            "balance %d¢ → %d¢",
+            trade_id, trade.ticker, trade.side, quantity, current_bid_cents,
+            proceeds, pnl, old_balance, new_balance,
+        )
+
+        return SellResult(
+            trade_id=trade_id,
+            ticker=trade.ticker,
+            side=trade.side,
+            sell_price_cents=current_bid_cents,
+            quantity=quantity,
+            proceeds_cents=proceeds,
+            pnl_cents=pnl,
+            mode=_PAPER_MODE,
+            order_id=None,
+        )
 
 
 # ---------------------------------------------------------------------------

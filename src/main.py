@@ -3,7 +3,7 @@ Entry point — python -m src.main --mode paper|live
 
 TRADING LOOP
 ------------
-Each cycle (default 5 minutes, configurable via CYCLE_INTERVAL_SECONDS):
+Each cycle (adaptive interval based on ET time — overnight 15 min, normal 5 min, pre-close 90 sec):
 
   1. Fetch all active KXHIGH markets from Kalshi.
   2. Batch-fetch METAR observations for every city in those markets.
@@ -60,14 +60,69 @@ from src.execution.trade_logger import TradeLogger
 from src.monitoring.telegram_alerts import (
     send_trade_alert, send_daily_summary, send_error_alert,
 )
-from src.strategy.position_sizer import compute_bet_size
-from src.strategy.probability import bracket_probability
+from src.strategy.position_sizer import compute_bet_size, SizingResult
+from src.strategy.probability import bracket_probability, metar_updated_probability
 from src.strategy.risk_manager import (
     check_trade, Portfolio, Position, TradeRequest, RiskDecision, CITY_COORDS,
 )
-from src.strategy.signals import generate_signal, Signal
+from src.strategy.signals import generate_signal, Signal, calculate_ev, calculate_ev_no
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Adaptive cycle interval
+# ---------------------------------------------------------------------------
+
+def _cycle_interval_seconds(now_et: datetime) -> int:
+    """
+    Return how long to sleep after this cycle, based on the current ET hour.
+
+    Three windows:
+      OVERNIGHT  (00:00 – OVERNIGHT_END_HOUR)    → long interval
+      NORMAL     (OVERNIGHT_END_HOUR – PRE_CLOSE_START_HOUR) → medium interval
+      PRE_CLOSE  (PRE_CLOSE_START_HOUR – 24:00)  → short interval
+
+    Why different rates?
+      - Overnight: weather markets exist but price discovery is slow and
+        bid-ask spreads widen. Scanning every 15 minutes is sufficient.
+      - Normal business hours: 5-minute cadence catches new edges without
+        hammering the API.
+      - Pre-close: temperature is being confirmed by afternoon METARs,
+        market prices move fast, and METAR conditional updates become the
+        dominant signal. 90-second cadence captures these windows.
+
+    If settings.CYCLE_INTERVAL_SECONDS is non-zero, it overrides the
+    adaptive schedule entirely (backward-compatible fixed-interval mode).
+
+    Args:
+        now_et: Current time in Eastern Time (timezone-aware datetime).
+
+    Returns:
+        Number of seconds to sleep.
+    """
+    # Fixed override takes priority (set in .env as CYCLE_INTERVAL_SECONDS=N).
+    if settings.CYCLE_INTERVAL_SECONDS > 0:
+        return settings.CYCLE_INTERVAL_SECONDS
+
+    hour = now_et.hour
+
+    if hour < settings.OVERNIGHT_END_HOUR:
+        interval = settings.CYCLE_INTERVAL_OVERNIGHT_SECONDS
+        window   = "OVERNIGHT"
+    elif hour < settings.PRE_CLOSE_START_HOUR:
+        interval = settings.CYCLE_INTERVAL_NORMAL_SECONDS
+        window   = "NORMAL"
+    else:
+        interval = settings.CYCLE_INTERVAL_PRE_CLOSE_SECONDS
+        window   = "PRE_CLOSE"
+
+    logger.debug(
+        "_cycle_interval_seconds: ET hour=%d window=%s → %ds",
+        hour, window, interval,
+    )
+    return interval
+
 
 # ---------------------------------------------------------------------------
 # City → ICAO station mapping (for METAR fetching)
@@ -110,6 +165,107 @@ _ET = pytz.timezone("America/New_York")
 
 
 # ---------------------------------------------------------------------------
+# Liquidity filter
+# ---------------------------------------------------------------------------
+
+def _is_liquid(market: MarketInfo) -> bool:
+    """
+    Return True if the market passes minimum liquidity requirements.
+
+    Two checks:
+    1. Bid-ask spread: yes_ask - yes_bid <= settings.MAX_BID_ASK_SPREAD_CENTS.
+       Wide spreads mean the market is thinly traded. Entering a 20¢-wide
+       spread costs you real edge even before fees — you're paying an implicit
+       premium above fair value.
+
+    2. Open interest: if settings.MIN_OPEN_INTEREST > 0 and the market
+       reports open interest, require at least that many contracts.
+       MIN_OPEN_INTEREST=0 (default) disables this check entirely.
+
+    Why skip silently (return False) rather than raise? Thin markets are
+    routine — they just don't deserve a bet. Callers log a debug message.
+    """
+    yes_bid = market.yes_bid
+    yes_ask = market.yes_ask
+
+    if yes_bid is not None and yes_ask is not None:
+        spread = yes_ask - yes_bid
+        if spread > settings.MAX_BID_ASK_SPREAD_CENTS:
+            logger.debug(
+                "_is_liquid: %s YES spread %d¢ exceeds max %d¢ — skipping",
+                market.ticker, spread, settings.MAX_BID_ASK_SPREAD_CENTS,
+            )
+            return False
+
+    if (
+        settings.MIN_OPEN_INTEREST > 0
+        and market.open_interest is not None
+        and market.open_interest < settings.MIN_OPEN_INTEREST
+    ):
+        logger.debug(
+            "_is_liquid: %s open_interest %d < min %d — skipping",
+            market.ticker, market.open_interest, settings.MIN_OPEN_INTEREST,
+        )
+        return False
+
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Correlation filter — one bracket per city per day
+# ---------------------------------------------------------------------------
+
+from dataclasses import dataclass as _dataclass
+
+@_dataclass
+class TradeCandidate:
+    """
+    A market that passed signal generation and risk checks, pending execution.
+
+    Separating evaluation from execution lets us apply the correlation filter:
+    collect all candidates for the cycle, keep only the highest-edge bracket
+    per (city, settlement_date), then execute that shortlist.
+
+    Why one bracket per city per day?  Multiple brackets for the same city on
+    the same settlement date resolve against the same observed temperature —
+    they are perfectly correlated.  Treating them independently overstates
+    diversification and concentrates real risk on a single weather outcome.
+    """
+    market:       "MarketInfo"
+    city:         str
+    target_dt:    str           # 'YYYY-MM-DD' settlement date
+    trade_signal: "TradeSignal"
+    sizing:       "SizingResult"
+    p_model:      float
+    edge:         float
+
+
+def _best_per_city_date(candidates: list[TradeCandidate]) -> list[TradeCandidate]:
+    """
+    From a list of trade candidates, keep only the highest-edge bracket per
+    (city, settlement_date) pair.
+
+    Mirrors the same filter in BacktestEngine._simulate_test_period() so
+    live and backtest behaviour are consistent.
+    """
+    best: dict[tuple[str, str], TradeCandidate] = {}
+    for c in candidates:
+        key = (c.city, c.target_dt)
+        if key not in best or c.edge > best[key].edge:
+            best[key] = c
+
+    kept    = list(best.values())
+    dropped = len(candidates) - len(kept)
+    if dropped:
+        logger.info(
+            "_best_per_city_date: kept %d/%d candidates "
+            "(%d correlated bracket(s) dropped)",
+            len(kept), len(candidates), dropped,
+        )
+    return kept
+
+
+# ---------------------------------------------------------------------------
 # TradingBot — encapsulates state and per-cycle logic
 # ---------------------------------------------------------------------------
 
@@ -137,6 +293,13 @@ class TradingBot:
         self._halt = False          # set True by drawdown kill switch
         self._last_summary_date: Optional[date] = None
 
+        # Ensemble cache — keyed by (lat, lon), cleared at the start of each
+        # cycle. The ensemble only changes every 6–12 hours (GFS/ECMWF model
+        # runs), so every market for the same city returns identical data within
+        # one 5-minute cycle. Caching here cuts ~95% of Open-Meteo API calls
+        # and eliminates the main source of per-cycle latency.
+        self._ensemble_cache: dict[tuple[float, float], EnsembleForecast] = {}
+
     # ------------------------------------------------------------------
     # Public: start the loop
     # ------------------------------------------------------------------
@@ -147,8 +310,17 @@ class TradingBot:
 
         Returns when self._stop is True (SIGINT/SIGTERM received).
         """
-        logger.info("TradingBot: loop started (mode=%s, interval=%ds)",
-                    self.mode.upper(), settings.CYCLE_INTERVAL_SECONDS)
+        if settings.CYCLE_INTERVAL_SECONDS > 0:
+            logger.info("TradingBot: loop started (mode=%s, fixed interval=%ds)",
+                        self.mode.upper(), settings.CYCLE_INTERVAL_SECONDS)
+        else:
+            logger.info(
+                "TradingBot: loop started (mode=%s, adaptive: overnight=%ds normal=%ds pre_close=%ds)",
+                self.mode.upper(),
+                settings.CYCLE_INTERVAL_OVERNIGHT_SECONDS,
+                settings.CYCLE_INTERVAL_NORMAL_SECONDS,
+                settings.CYCLE_INTERVAL_PRE_CLOSE_SECONDS,
+            )
 
         while not self._stop:
             if self._halt:
@@ -166,7 +338,11 @@ class TradingBot:
             self._maybe_send_daily_summary()
 
             # Sleep in small increments so Ctrl+C is responsive.
-            self._interruptible_sleep(settings.CYCLE_INTERVAL_SECONDS)
+            # Use adaptive interval based on ET time of day.
+            now_et = datetime.now(_ET)
+            interval = _cycle_interval_seconds(now_et)
+            logger.info("TradingBot: sleeping %ds until next cycle", interval)
+            self._interruptible_sleep(interval)
 
         logger.info("TradingBot: loop exited cleanly.")
 
@@ -180,8 +356,16 @@ class TradingBot:
     # ------------------------------------------------------------------
 
     def _run_cycle(self) -> None:
-        """One full scan: fetch markets → process each one."""
+        """One full scan: check settlements → fetch markets → process each one."""
         logger.info("TradingBot: starting cycle")
+
+        # Clear per-cycle ensemble cache so we re-fetch at most once per city
+        # per cycle, but never carry stale data across cycles.
+        self._ensemble_cache.clear()
+
+        # Settle open positions first so exposure limits reflect closed trades
+        # before we evaluate new ones.
+        self._check_settlements()
 
         markets = self._fetch_active_markets()
         if not markets:
@@ -192,48 +376,83 @@ class TradingBot:
         metars = self._fetch_metars_for_markets(markets)
         logger.info("TradingBot: fetched %d METARs", len(metars))
 
-        processed = skipped = errors = 0
+        # Check open positions for early-exit conditions before evaluating new ones.
+        # This also warms the ensemble cache for cities with open positions,
+        # so subsequent _process_market calls for the same cities are free.
+        self._check_exit_conditions(markets, metars)
+
+        # Phase 1 — evaluate every market, collect trade candidates.
+        candidates: list[TradeCandidate] = []
+        skipped = eval_errors = 0
         for market in markets:
-            # A previous market may have triggered the drawdown kill switch.
-            # Stop processing remaining markets in this cycle immediately.
             if self._halt:
                 logger.critical(
                     "TradingBot: HALT triggered mid-cycle — skipping remaining markets."
                 )
                 break
-
             try:
-                acted = self._process_market(market, metars)
-                if acted:
-                    processed += 1
+                candidate = self._evaluate_market(market, metars)
+                if candidate is not None:
+                    candidates.append(candidate)
                 else:
                     skipped += 1
             except Exception as exc:
                 logger.warning(
-                    "TradingBot: error processing %s — %s", market.ticker, exc,
+                    "TradingBot: error evaluating %s — %s", market.ticker, exc,
                     exc_info=True,
                 )
-                errors += 1
+                eval_errors += 1
+
+        # Phase 2 — correlation filter: one bracket per city per settlement date.
+        to_execute = _best_per_city_date(candidates)
+
+        # Phase 3 — execute the shortlist.
+        executed = exec_errors = 0
+        for candidate in to_execute:
+            if self._halt:
+                logger.critical(
+                    "TradingBot: HALT triggered mid-execution — stopping."
+                )
+                break
+            try:
+                self._execute_candidate(candidate)
+                executed += 1
+            except Exception as exc:
+                logger.error(
+                    "TradingBot: error executing %s — %s",
+                    candidate.market.ticker, exc, exc_info=True,
+                )
+                send_error_alert(
+                    f"Execution failed for {candidate.market.ticker}: {exc}"
+                )
+                exec_errors += 1
 
         logger.info(
-            "TradingBot: cycle done — %d executed, %d skipped/HOLD, %d errors",
-            processed, skipped, errors,
+            "TradingBot: cycle done — %d evaluated, %d→%d executed "
+            "(%d correlation-filtered), %d skipped/HOLD, %d errors",
+            len(markets), len(candidates), executed,
+            len(candidates) - len(to_execute), skipped,
+            eval_errors + exec_errors,
         )
 
-    def _process_market(
+    def _evaluate_market(
         self,
         market: MarketInfo,
         metars: dict[str, MetarObservation],
-    ) -> bool:
+    ) -> Optional[TradeCandidate]:
         """
-        Run the full pipeline for one market.
+        Run the evaluation pipeline for one market.
 
-        Returns True if a trade was executed, False for HOLD/skipped/rejected.
+        Returns a TradeCandidate if the market passes signal generation and
+        risk checks, or None for HOLD / skipped / rejected.
+
+        Does NOT execute — execution happens after the correlation filter
+        (_best_per_city_date) has been applied across all candidates.
         """
         parsed = parse_ticker(market.ticker)
         if parsed is None:
-            logger.debug("_process_market: can't parse %s, skipping", market.ticker)
-            return False
+            logger.debug("_evaluate_market: can't parse %s, skipping", market.ticker)
+            return None
 
         city      = parsed["city"]
         target_dt = parsed["date"]       # 'YYYY-MM-DD'
@@ -244,38 +463,66 @@ class TradingBot:
         yes_ask = market.yes_ask
         no_ask  = market.no_ask
         if yes_ask is None or no_ask is None:
-            logger.debug("_process_market: %s has no ask prices, skipping", market.ticker)
-            return False
+            logger.debug("_evaluate_market: %s has no ask prices, skipping", market.ticker)
+            return None
 
-        # METAR observation (informational — log current temp, don't gate on it).
-        icao = CITY_TO_ICAO.get(city)
-        if icao and icao in metars:
-            obs = metars[icao]
+        # Liquidity filter — skip wide-spread or thin-volume markets.
+        if not _is_liquid(market):
             logger.info(
-                "%s: current METAR %.1f°F (%s) — bracket [%.0f, %.0f)",
-                market.ticker, obs.temp_f, icao, low_f, high_f,
+                "_evaluate_market: %s failed liquidity filter (spread or open_interest)",
+                market.ticker,
             )
+            return None
+
+        # METAR — extract obs here so it's available for the probability update below.
+        icao = CITY_TO_ICAO.get(city)
+        obs: Optional[MetarObservation] = metars.get(icao) if icao else None
 
         # Ensemble forecast → bracket probability.
         coords = CITY_COORDS.get(city)
         if coords is None:
-            logger.warning("_process_market: no coords for city %r, skipping", city)
-            return False
+            logger.warning("_evaluate_market: no coords for city %r, skipping", city)
+            return None
 
-        try:
-            forecast = fetch_ensemble(coords[0], coords[1])
-        except Exception as exc:
-            logger.warning("_process_market: ensemble fetch failed for %s — %s",
-                           market.ticker, exc)
-            return False
+        cache_key = (coords[0], coords[1])
+        if cache_key in self._ensemble_cache:
+            forecast = self._ensemble_cache[cache_key]
+            logger.debug("_evaluate_market: ensemble cache hit for %s (%s)", city, cache_key)
+        else:
+            try:
+                forecast = fetch_ensemble(coords[0], coords[1])
+                self._ensemble_cache[cache_key] = forecast
+                logger.debug("_evaluate_market: ensemble cache miss for %s — fetched", city)
+            except Exception as exc:
+                logger.warning("_evaluate_market: ensemble fetch failed for %s — %s",
+                               market.ticker, exc)
+                return None
 
         if forecast.members_df.empty:
-            logger.warning("_process_market: empty ensemble for %s", market.ticker)
-            return False
+            logger.warning("_evaluate_market: empty ensemble for %s", market.ticker)
+            return None
 
         bp = bracket_probability(forecast.members_df, low_f, high_f,
                                  target_date=target_dt)
         p_model = bp.p
+
+        # Apply METAR update: condition the ensemble probability on the current
+        # observation. The current temperature is a real-time lower bound on the
+        # daily high — members that predicted a lower peak are now impossible.
+        if obs is not None:
+            p_model_raw = p_model
+            p_model = metar_updated_probability(
+                bp.member_highs, obs.temp_f, low_f, high_f
+            )
+            logger.info(
+                "%s: METAR %.1f°F (%s) — p_model %.3f → %.3f (bracket [%.0f, %.0f))",
+                market.ticker, obs.temp_f, icao, p_model_raw, p_model, low_f, high_f,
+            )
+        else:
+            logger.debug(
+                "%s: no METAR for %s, p_model=%.3f (ensemble only)",
+                market.ticker, city, p_model,
+            )
 
         # Signal generation.
         trade_signal = generate_signal(
@@ -288,13 +535,12 @@ class TradingBot:
 
         if trade_signal.signal == Signal.HOLD:
             logger.debug("%s: HOLD (p_model=%.3f)", market.ticker, p_model)
-            return False
+            return None
 
         # Risk check.
         portfolio = self._build_portfolio()
         cost_per_contract = trade_signal.ev.cost_cents  # type: ignore[union-attr]
 
-        # Estimate quantity for risk check: bet_cents / price (will be refined).
         bankroll = self._current_bankroll()
         sizing = compute_bet_size(
             p_win=p_model,
@@ -304,7 +550,7 @@ class TradingBot:
 
         if sizing.bet_cents <= 0:
             logger.debug("%s: zero sizing, skipping", market.ticker)
-            return False
+            return None
 
         risk_req = TradeRequest(
             ticker=market.ticker,
@@ -321,24 +567,33 @@ class TradingBot:
                 send_error_alert(f"PERMANENT HALT: {decision.reason}")
             elif decision.is_pause:
                 send_error_alert(f"Trading paused: {decision.reason}")
-            return False
+            return None
 
-        # Execute.
+        return TradeCandidate(
+            market=market,
+            city=city,
+            target_dt=target_dt,
+            trade_signal=trade_signal,
+            sizing=sizing,
+            p_model=p_model,
+            edge=trade_signal.ev.edge,  # type: ignore[union-attr]
+        )
+
+    def _execute_candidate(self, candidate: TradeCandidate) -> None:
+        """Execute a trade candidate that has already passed evaluation and filtering."""
+        market       = candidate.market
+        trade_signal = candidate.trade_signal
+        sizing       = candidate.sizing
+
+        orderbook: Optional[Orderbook] = None
         try:
-            orderbook: Optional[Orderbook] = None
-            try:
-                orderbook = self._client.get_orderbook(market.ticker)
-            except Exception as exc:
-                logger.warning("%s: orderbook fetch failed (%s), using signal price",
-                               market.ticker, exc)
-
-            fill = self._trader.execute(trade_signal, sizing, orderbook)
+            orderbook = self._client.get_orderbook(market.ticker)
         except Exception as exc:
-            logger.error("%s: execution failed — %s", market.ticker, exc)
-            send_error_alert(f"Execution failed for {market.ticker}: {exc}")
-            return False
+            logger.warning("%s: orderbook fetch failed (%s), using signal price",
+                           market.ticker, exc)
 
-        # Telegram alert.
+        fill = self._trader.execute(trade_signal, sizing, orderbook)
+
         balance_after = fill.balance_after_cents  # None in live mode
         send_trade_alert(
             mode=fill.mode,
@@ -358,7 +613,6 @@ class TradingBot:
             "TradingBot: EXECUTED %s %s %d×%d¢ (trade_id=%d)",
             fill.ticker, fill.side, fill.quantity, fill.fill_price_cents, fill.trade_id,
         )
-        return True
 
     # ------------------------------------------------------------------
     # Portfolio snapshot
@@ -410,6 +664,184 @@ class TradingBot:
     # ------------------------------------------------------------------
     # Data fetching helpers
     # ------------------------------------------------------------------
+
+    def _check_settlements(self) -> None:
+        """
+        Check all open positions and record outcomes for any that have settled.
+
+        Called at the start of every cycle so exposure limits and P&L
+        reflect closed positions before we evaluate new ones.
+
+        Each ticker is checked independently — a network error on one
+        doesn't prevent the others from settling.
+        """
+        open_trades = self._logger.get_open_trades(mode=self.mode)
+        if not open_trades:
+            return
+
+        settled = 0
+        for trade in open_trades:
+            try:
+                result = self._client.get_market_result(trade.ticker)
+                if result is None:
+                    continue  # still open
+                self._trader.record_outcome(trade.id, result)
+                settled += 1
+                logger.info(
+                    "_check_settlements: %s → %s (trade_id=%d)",
+                    trade.ticker, result, trade.id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "_check_settlements: error on trade_id=%d %s — %s",
+                    trade.id, trade.ticker, exc,
+                )
+
+        if settled:
+            logger.info(
+                "_check_settlements: recorded %d/%d outcomes",
+                settled, len(open_trades),
+            )
+
+    def _check_exit_conditions(
+        self,
+        markets: list[MarketInfo],
+        metars: dict[str, MetarObservation],
+    ) -> None:
+        """
+        Check all open positions for early-exit conditions.
+
+        For each open trade, re-runs the probability model with the latest
+        ensemble and METAR data. If the current edge is worse than
+        -MIN_EDGE_THRESHOLD, sells the position at the current bid.
+
+        Why exit early? If the model now says the position has strong negative
+        EV, holding to expiry is worse in expectation than recovering whatever
+        the current bid offers. A 30¢ sell on a 40¢ loser saves 10¢ per
+        contract vs holding to zero.
+
+        Uses the cycle's ensemble cache — no extra API calls for cities
+        already evaluated this cycle.
+        """
+        open_trades = self._logger.get_open_trades(mode=self.mode)
+        if not open_trades:
+            return
+
+        market_by_ticker: dict[str, MarketInfo] = {m.ticker: m for m in markets}
+        exited = 0
+
+        for trade in open_trades:
+            try:
+                did_exit = self._evaluate_exit(trade, market_by_ticker, metars)
+                if did_exit:
+                    exited += 1
+            except Exception as exc:
+                logger.warning(
+                    "_check_exit_conditions: error on trade_id=%d %s — %s",
+                    trade.id, trade.ticker, exc,
+                )
+
+        if exited:
+            logger.info("_check_exit_conditions: exited %d position(s)", exited)
+
+    def _evaluate_exit(
+        self,
+        trade,                                     # TradeRecord
+        market_by_ticker: dict[str, MarketInfo],
+        metars: dict[str, MetarObservation],
+    ) -> bool:
+        """
+        Decide whether to exit one open position.
+
+        Returns True if an exit was triggered, False if the position is held.
+
+        Exit condition: re-evaluate EV using the current p_model (updated
+        ensemble + METAR) and current market ask price. If the edge is worse
+        than -MIN_EDGE_THRESHOLD, sell at the current bid.
+
+        This uses the same edge formula as entry (calculate_ev / calculate_ev_no)
+        so the exit threshold is symmetric with the entry threshold.
+        """
+        market = market_by_ticker.get(trade.ticker)
+        if market is None:
+            return False  # market not in active list this cycle — skip
+
+        parsed = parse_ticker(trade.ticker)
+        if parsed is None:
+            return False
+
+        city      = parsed["city"]
+        target_dt = parsed["date"]
+        low_f     = parsed["bracket_low"]
+        high_f    = parsed["bracket_high"]
+
+        coords = CITY_COORDS.get(city)
+        if coords is None:
+            return False
+
+        # Re-use the cycle's ensemble cache to avoid duplicate API calls.
+        cache_key = (coords[0], coords[1])
+        if cache_key in self._ensemble_cache:
+            forecast = self._ensemble_cache[cache_key]
+        else:
+            try:
+                forecast = fetch_ensemble(coords[0], coords[1])
+                self._ensemble_cache[cache_key] = forecast
+            except Exception as exc:
+                logger.warning(
+                    "_evaluate_exit: ensemble fetch failed for %s — %s",
+                    trade.ticker, exc,
+                )
+                return False
+
+        if forecast.members_df.empty:
+            return False
+
+        bp = bracket_probability(forecast.members_df, low_f, high_f,
+                                 target_date=target_dt)
+        p_model = bp.p
+
+        icao = CITY_TO_ICAO.get(city)
+        obs: Optional[MetarObservation] = metars.get(icao) if icao else None
+        if obs is not None:
+            p_model = metar_updated_probability(
+                bp.member_highs, obs.temp_f, low_f, high_f
+            )
+
+        side = trade.side.upper()
+
+        # Calculate current edge with updated p_model and current market prices.
+        if side == "YES":
+            if market.yes_ask is None or market.yes_bid is None:
+                return False
+            ev       = calculate_ev(p_model, market.yes_ask)
+            sell_bid = market.yes_bid
+        else:
+            if market.no_ask is None or market.no_bid is None:
+                return False
+            ev       = calculate_ev_no(p_model, market.no_ask)
+            sell_bid = market.no_bid
+
+        if ev.edge >= -settings.MIN_EDGE_THRESHOLD:
+            logger.debug(
+                "_evaluate_exit: %s %s edge=%.3f ≥ -%.3f — holding",
+                trade.ticker, side, ev.edge, settings.MIN_EDGE_THRESHOLD,
+            )
+            return False
+
+        # Edge is worse than -threshold → exit the position.
+        logger.info(
+            "_evaluate_exit: %s %s p_model=%.3f edge=%.3f < -%.3f → EXIT at %d¢",
+            trade.ticker, side, p_model, ev.edge, settings.MIN_EDGE_THRESHOLD, sell_bid,
+        )
+
+        sell = self._trader.sell_position(trade.id, sell_bid)
+        send_error_alert(
+            f"EARLY EXIT [{self.mode.upper()}] {trade.ticker} {side} "
+            f"{sell.quantity}×{sell_bid}¢ | P&L={sell.pnl_cents:+.0f}¢ | "
+            f"edge={ev.edge:.3f}"
+        )
+        return True
 
     def _fetch_active_markets(self) -> list[MarketInfo]:
         """
@@ -627,10 +1059,18 @@ def main() -> None:
         sys.exit(1)
 
     logger.info("Kalshi Weather Bot starting — mode=%s", effective_mode.upper())
-    logger.info("Bankroll: $%.2f | Max bet: $%.2f | Cycle: %ds",
+    if settings.CYCLE_INTERVAL_SECONDS > 0:
+        cycle_desc = f"fixed {settings.CYCLE_INTERVAL_SECONDS}s"
+    else:
+        cycle_desc = (
+            f"adaptive overnight={settings.CYCLE_INTERVAL_OVERNIGHT_SECONDS}s "
+            f"normal={settings.CYCLE_INTERVAL_NORMAL_SECONDS}s "
+            f"pre_close={settings.CYCLE_INTERVAL_PRE_CLOSE_SECONDS}s"
+        )
+    logger.info("Bankroll: $%.2f | Max bet: $%.2f | Cycle: %s",
                 settings.STARTING_BANKROLL_CENTS / 100,
                 settings.MAX_SINGLE_BET_CENTS / 100,
-                settings.CYCLE_INTERVAL_SECONDS)
+                cycle_desc)
     logger.info("Telegram alerts: %s", "enabled" if settings.TELEGRAM_ENABLED else "disabled")
 
     # Build shared components.
@@ -666,7 +1106,7 @@ def main() -> None:
 
     send_error_alert(
         f"Kalshi Weather Bot started ({effective_mode.upper()}). "
-        f"Cycle interval: {settings.CYCLE_INTERVAL_SECONDS}s."
+        f"Cycle: {cycle_desc}."
     )
 
     bot.run()

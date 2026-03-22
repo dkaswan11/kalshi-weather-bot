@@ -90,7 +90,7 @@ CITY_SUFFIX_MAP: dict[str, str] = {
     "TLV":   "las_vegas",
     "PHIL":  "philadelphia",
     "TSATX": "san_antonio",
-    "NY0":   "new_york",
+    "NY":    "new_york",
 }
 
 # Backwards-compatibility alias (tests and external code may import CITY_CODE_MAP).
@@ -114,7 +114,7 @@ ALL_WEATHER_SERIES: list[str] = [
     "KXHIGHTLV",    # Las Vegas
     "KXHIGHPHIL",   # Philadelphia
     "KXHIGHTSATX",  # San Antonio
-    "KXHIGHNY0",    # New York
+    "KXHIGHNY",     # New York
 ]
 
 # City → (lat, lon) — duplicated from risk_manager so data_loader has no strategy import.
@@ -418,6 +418,17 @@ class DataLoader:
         'settled', 'determined') in its pydantic model — so it raises
         ValidationError before we ever see the data. Making the HTTP call
         ourselves and parsing the raw JSON avoids this entirely.
+
+        Entry price limitation:
+          Kalshi does not expose intraday price history for settled markets.
+          'previous_price_dollars' is captured at the settlement tick and is
+          1¢/99¢ for ~94% of bracket markets (outcome already certain).
+          We accept it only when it's in [5, 95] (genuine uncertainty), then
+          fall back to bid/ask midpoint in the same range, then 50¢.
+          50¢ is the honest neutral baseline when no pre-entry price exists;
+          the backtest should be read as a signal-quality test rather than
+          a realistic P&L simulation.  VWAP via /trades is not attempted
+          because Kalshi returns 404 for that endpoint on finalized markets.
         """
         _BASE = "https://api.elections.kalshi.com/trade-api/v2"
         auth  = self._kalshi._client.kalshi_auth  # KalshiAuth from the SDK
@@ -452,8 +463,38 @@ class DataLoader:
                 parsed = parse_ticker(ticker)
                 if parsed is None:
                     continue
-                # Use last_price if available; fall back to yes_ask, then 50.
-                last_price = m.get("last_price") or m.get("yes_ask") or 50
+
+                close_time = str(m.get("close_time") or "")
+
+                # Entry price: best available pre-settlement price in cents.
+                # VWAP is not attempted here — see docstring.
+                #
+                # Kalshi does not keep intraday price snapshots for settled
+                # markets. The 'previous_price_dollars' field is captured at
+                # the moment just before the final settlement tick. For ~94%
+                # of bracket markets this is already 1¢ or 99¢ (outcome is
+                # already certain), so it is NOT a useful pre-entry proxy.
+                # We only accept prices in [5, 95] (genuinely uncertain range).
+                # The ~6% of markets still in that range get a real price;
+                # the rest fall back to 50¢ (neutral baseline).
+                #
+                # The bid/ask midpoint is filtered the same way inside
+                # _midpoint_cents (it rejects values outside [1,99]).
+                # We add an additional [5,95] gate here for consistency.
+                prev_cents = _dollars_to_cents(m.get("previous_price_dollars"))
+                mid_cents  = _midpoint_cents(
+                    m.get("previous_yes_bid_dollars"),
+                    m.get("previous_yes_ask_dollars"),
+                )
+                # Only use these prices if they reflect genuine uncertainty.
+                entry_price: int
+                if prev_cents is not None and 5 <= prev_cents <= 95:
+                    entry_price = prev_cents
+                elif mid_cents is not None and 5 <= mid_cents <= 95:
+                    entry_price = mid_cents
+                else:
+                    entry_price = 50
+
                 records.append(MarketRecord(
                     ticker=ticker,
                     city=parsed["city"],
@@ -461,8 +502,8 @@ class DataLoader:
                     bracket_low=parsed["bracket_low"],
                     bracket_high=parsed["bracket_high"],
                     result=(m.get("result") or "").lower(),
-                    last_price_yes=int(last_price),
-                    close_time=str(m.get("close_time") or ""),
+                    last_price_yes=entry_price,
+                    close_time=close_time,
                 ))
 
             cursor = data.get("cursor")
@@ -471,6 +512,85 @@ class DataLoader:
 
         logger.info("_fetch_settled_markets: fetched %d records", len(records))
         return records
+
+    def _fetch_market_vwap(
+        self,
+        ticker: str,
+        close_time: str,
+        auth,
+        base_url: str,
+    ) -> Optional[int]:
+        """
+        Compute the VWAP of YES-side trades in the final 2 hours before market close.
+
+        Why VWAP over the last 2 hours?
+        A limit-order bot entering a position would fill at prices prevailing
+        in the run-up to close, not at a single last-traded snapshot. The 2-hour
+        window captures the price discovery period when weather data is firmest
+        and trading volume is highest, giving a realistic entry price estimate.
+
+        Returns the VWAP in cents (rounded), or None if:
+        - close_time is missing/unparseable
+        - no trades exist in the window
+        - the HTTP request fails for any reason (caller falls back to last_price)
+        """
+        if not close_time:
+            return None
+
+        # Parse close_time; handle both 'Z' suffix and '+00:00' offset.
+        try:
+            close_dt = datetime.fromisoformat(close_time.replace("Z", "+00:00"))
+        except ValueError:
+            logger.warning("_fetch_market_vwap: unparseable close_time %r for %s",
+                           close_time, ticker)
+            return None
+
+        window_start = close_dt - timedelta(hours=2)
+        min_ts = int(window_start.timestamp())
+        max_ts = int(close_dt.timestamp())
+
+        url = f"{base_url}/markets/{ticker}/trades"
+        headers = auth.create_auth_headers("GET", url)
+        headers["Content-Type"] = "application/json"
+
+        total_value = 0   # sum(yes_price × count)
+        total_count = 0   # sum(count)
+        cursor: Optional[str] = None
+
+        while True:
+            params: dict = {"min_ts": min_ts, "max_ts": max_ts, "limit": 200}
+            if cursor:
+                params["cursor"] = cursor
+
+            try:
+                resp = self._session.get(url, params=params, headers=headers,
+                                         timeout=_REQUEST_TIMEOUT)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception as exc:
+                # 404 is expected for settled/finalized markets (Kalshi only keeps
+                # trade history for active markets). Log at DEBUG so it doesn't
+                # flood logs during backtest cache refresh; other errors at WARNING.
+                is_404 = "404" in str(exc)
+                log = logger.debug if is_404 else logger.warning
+                log("_fetch_market_vwap: request failed for %s: %s", ticker, exc)
+                return None
+
+            for trade in data.get("trades") or []:
+                price = trade.get("yes_price")
+                count = trade.get("count") or 0
+                if price is not None and count > 0:
+                    total_value += price * count
+                    total_count += count
+
+            cursor = data.get("cursor")
+            if not cursor or not data.get("trades"):
+                break
+
+        if total_count == 0:
+            return None
+
+        return round(total_value / total_count)
 
     # ------------------------------------------------------------------
     # Weather data
@@ -680,6 +800,40 @@ class DataLoader:
 # ---------------------------------------------------------------------------
 # Utilities
 # ---------------------------------------------------------------------------
+
+def _dollars_to_cents(val) -> Optional[int]:
+    """
+    Convert a Kalshi dollar-string ('0.4500') to integer cents (45).
+
+    Returns None if:
+    - val is None / empty
+    - val cannot be parsed as a float
+    - the resulting cents is outside [1, 99] (post-settlement 0¢/100¢ prices
+      are deliberately excluded — they reflect finalized outcomes, not
+      meaningful pre-settlement market prices)
+    """
+    if val is None:
+        return None
+    try:
+        cents = round(float(val) * 100)
+        return cents if 1 <= cents <= 99 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _midpoint_cents(bid_dollars, ask_dollars) -> Optional[int]:
+    """
+    Return the bid/ask midpoint in integer cents, or None if not computable.
+    The midpoint is only returned if both values parse and the result falls
+    in [1, 99] (same reasoning as _dollars_to_cents).
+    """
+    bid = _dollars_to_cents(bid_dollars)
+    ask = _dollars_to_cents(ask_dollars)
+    if bid is None or ask is None:
+        return None
+    mid = round((bid + ask) / 2)
+    return mid if 1 <= mid <= 99 else None
+
 
 def _date_to_ts(date_str: str, end_of_day: bool = False) -> int:
     """Convert YYYY-MM-DD to a Unix timestamp (seconds). Used for Kalshi API filters."""

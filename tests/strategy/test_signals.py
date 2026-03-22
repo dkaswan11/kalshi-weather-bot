@@ -11,6 +11,8 @@ from src.strategy.signals import (
     TradeSignal,
     EVResult,
     MAKER_FEE_RATE,
+    MIN_YES_ASK_CENTS,
+    MAX_EDGE_CAP,
 )
 
 
@@ -197,3 +199,71 @@ def test_signal_uses_settings_threshold_by_default():
         p_model=price / 100, yes_ask_cents=price, no_ask_cents=price,
     )
     assert signal.signal == Signal.HOLD
+
+
+# ---------------------------------------------------------------------------
+# Filter 1: MIN_YES_ASK_CENTS — market has already decided
+# ---------------------------------------------------------------------------
+
+def test_signal_hold_when_yes_ask_below_floor():
+    """BUY_YES is blocked when yes_ask < MIN_YES_ASK_CENTS regardless of edge."""
+    # yes_ask=10¢ < 15¢ floor. Edge for YES would be ~462% but filter 1 blocks it.
+    # NO side has strongly negative EV at no_ask≈91, so result is HOLD.
+    signal = generate_signal(
+        ticker="TEST", city="chicago",
+        p_model=0.60, yes_ask_cents=10, no_ask_cents=91,
+        min_edge=0.08,
+    )
+    assert signal.signal == Signal.HOLD
+
+
+def test_signal_buy_yes_fires_at_floor_boundary():
+    """BUY_YES is allowed when yes_ask == MIN_YES_ASK_CENTS (inclusive boundary)."""
+    # yes_ask=15¢ is exactly at the floor — should not be blocked by filter 1.
+    # p_model=0.80: edge = (0.80*85*0.93 - 0.20*15)/15 = (63.24-3)/15 = 4.016 → 401%
+    # This is above MAX_EDGE_CAP (500%) check? 401% < 500% → passes filter 2.
+    signal = generate_signal(
+        ticker="TEST", city="chicago",
+        p_model=0.80, yes_ask_cents=MIN_YES_ASK_CENTS, no_ask_cents=87,
+        min_edge=0.08,
+    )
+    assert signal.signal == Signal.BUY_YES
+
+
+# ---------------------------------------------------------------------------
+# Filter 2: MAX_EDGE_CAP — astronomical edge from tiny price denominators
+# ---------------------------------------------------------------------------
+
+def test_signal_hold_when_no_edge_exceeds_cap():
+    """BUY_NO is blocked when NO edge exceeds MAX_EDGE_CAP (500%).
+
+    no_ask=3¢, p_no=0.95: edge_no = (0.95*97*0.93 - 0.05*3)/3 ≈ 28.5 → 2850%.
+    yes_ask=98 is above floor so filter 1 doesn't apply to YES.
+    YES edge is deeply negative (market nearly certain NO wins). → HOLD.
+    """
+    signal = generate_signal(
+        ticker="TEST", city="chicago",
+        p_model=0.05, yes_ask_cents=98, no_ask_cents=3,
+        min_edge=0.08,
+    )
+    assert signal.signal == Signal.HOLD
+
+
+def test_signal_buy_no_fires_just_below_cap():
+    """BUY_NO fires when NO edge is high but below MAX_EDGE_CAP.
+
+    no_ask=20¢, p_no=0.70: edge_no = (0.70*80*0.93 - 0.30*20)/20 ≈ 1.30 → 130%.
+    130% < 500% → passes filter 2 and should generate BUY_NO signal.
+    """
+    signal = generate_signal(
+        ticker="TEST", city="chicago",
+        p_model=0.30, yes_ask_cents=82, no_ask_cents=20,
+        min_edge=0.08,
+    )
+    assert signal.signal == Signal.BUY_NO
+
+
+def test_max_edge_cap_constant_is_reasonable():
+    """MAX_EDGE_CAP should be 5.0 (500%) — sanity check the constant value."""
+    assert MAX_EDGE_CAP == pytest.approx(5.0)
+    assert MIN_YES_ASK_CENTS == 15

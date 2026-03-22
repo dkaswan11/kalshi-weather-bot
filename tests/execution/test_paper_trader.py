@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from src.data.kalshi_client import Orderbook
-from src.execution.paper_trader import PaperTrader, FillResult
+from src.execution.paper_trader import PaperTrader, FillResult, SellResult
 from src.execution.trade_logger import TradeLogger
 from src.strategy.signals import Signal, TradeSignal, EVResult
 from src.strategy.position_sizer import SizingResult
@@ -361,3 +361,67 @@ def test_fill_price_clamped_to_1_99(tmp_path):
     )
     result = pt.execute(_buy_yes_signal(yes_ask=40), _sizing(200), extreme_ob)
     assert result.fill_price_cents == 99
+
+
+# ---------------------------------------------------------------------------
+# sell_position
+# ---------------------------------------------------------------------------
+
+def _buy_and_get_trade_id(tmp_path: Path, buy_price: int = 40, bet: int = 200) -> tuple:
+    """Helper: create a PaperTrader, execute a buy, return (pt, tl, trade_id)."""
+    tl = _make_logger(tmp_path)
+    pt = PaperTrader(logger_instance=tl, starting_balance_cents=50_000)
+    result = pt.execute(_buy_yes_signal(yes_ask=buy_price), _sizing(bet=bet), None)
+    return pt, tl, result.trade_id
+
+
+def test_sell_position_returns_sell_result(tmp_path):
+    """sell_position returns a SellResult with correct ticker and side."""
+    pt, tl, trade_id = _buy_and_get_trade_id(tmp_path)
+    sell = pt.sell_position(trade_id, current_bid_cents=35)
+    assert isinstance(sell, SellResult)
+    assert sell.trade_id == trade_id
+    assert sell.ticker == "KXHIGH-CHI-20240715-73"
+    assert sell.side == "YES"
+    assert sell.mode == "paper"
+    assert sell.order_id is None
+
+
+def test_sell_position_proceeds_added_to_balance(tmp_path):
+    """Balance should increase by sell_price × quantity after sell."""
+    pt, tl, trade_id = _buy_and_get_trade_id(tmp_path, buy_price=40, bet=200)
+    balance_before_sell = pt.balance_cents
+    sell = pt.sell_position(trade_id, current_bid_cents=35)
+    assert pt.balance_cents == balance_before_sell + sell.proceeds_cents
+
+
+def test_sell_position_profit_when_price_rises(tmp_path):
+    """Selling higher than buy price produces positive P&L."""
+    pt, tl, trade_id = _buy_and_get_trade_id(tmp_path, buy_price=40)
+    sell = pt.sell_position(trade_id, current_bid_cents=55)
+    # buy_price=40, qty = 200//40 = 5, sell=55 → pnl = (55-40)*5 = 75¢
+    assert sell.pnl_cents > 0
+    assert sell.pnl_cents == pytest.approx((55 - 40) * sell.quantity)
+
+
+def test_sell_position_loss_when_price_falls(tmp_path):
+    """Selling lower than buy price produces negative P&L."""
+    pt, tl, trade_id = _buy_and_get_trade_id(tmp_path, buy_price=40)
+    sell = pt.sell_position(trade_id, current_bid_cents=25)
+    assert sell.pnl_cents < 0
+    assert sell.pnl_cents == pytest.approx((25 - 40) * sell.quantity)
+
+
+def test_sell_position_removes_trade_from_open_list(tmp_path):
+    """After sell_position, the trade should no longer appear in get_open_trades."""
+    pt, tl, trade_id = _buy_and_get_trade_id(tmp_path)
+    assert any(t.id == trade_id for t in tl.get_open_trades())
+    pt.sell_position(trade_id, current_bid_cents=30)
+    assert not any(t.id == trade_id for t in tl.get_open_trades())
+
+
+def test_sell_position_raises_on_unknown_trade_id(tmp_path):
+    tl = _make_logger(tmp_path)
+    pt = PaperTrader(logger_instance=tl, starting_balance_cents=50_000)
+    with pytest.raises(ValueError, match="not found"):
+        pt.sell_position(9999, current_bid_cents=30)
