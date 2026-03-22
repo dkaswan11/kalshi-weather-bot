@@ -27,6 +27,7 @@ import pandas as pd
 import pytest
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Optional
 from unittest.mock import MagicMock, patch
 
 from src.config import settings
@@ -35,7 +36,7 @@ from src.data.metar_observer import MetarObservation
 from src.data.weather_ensemble import EnsembleForecast
 from src.execution.paper_trader import PaperTrader
 from src.execution.trade_logger import TradeLogger
-from src.main import TradingBot, _count_consecutive_losses
+from src.main import TradingBot, _count_consecutive_losses, _is_liquid
 from src.strategy.probability import BracketProbability
 
 
@@ -47,7 +48,9 @@ def _market(
     ticker: str = "KXHIGHCHI-26JUL15-B72.5",   # real Kalshi format: city=chicago, date=2026-07-15, bracket [72,73)
     yes_ask: int = 35,   # 35¢ → market says 35% chance YES wins
     no_ask: int = 65,    # 65¢ → market says 65% chance NO wins
+    yes_bid: Optional[int] = None,   # defaults to yes_ask - 2 if not provided
     status: str = "active",
+    open_interest: Optional[int] = None,
 ) -> MarketInfo:
     """Build a fake MarketInfo."""
     return MarketInfo(
@@ -57,11 +60,12 @@ def _market(
         title="Chicago High Temp",
         subtitle="72-73°F",
         status=status,
-        yes_bid=yes_ask - 2,
+        yes_bid=yes_bid if yes_bid is not None else yes_ask - 2,
         yes_ask=yes_ask,
         no_bid=no_ask - 2,
         no_ask=no_ask,
         close_time="2026-07-15T20:00:00",
+        open_interest=open_interest,
     )
 
 
@@ -1207,3 +1211,178 @@ def test_cycle_metar_update_applied_per_market_independently(tmp_path):
     trades = bot._logger.get_all_trades()
     assert len(trades) == 1
     assert "NY" in trades[0].ticker  # only NYC traded
+
+
+# ---------------------------------------------------------------------------
+# _is_liquid — unit tests
+# ---------------------------------------------------------------------------
+
+def test_is_liquid_narrow_spread_passes():
+    """A market with yes_ask - yes_bid == 2¢ (well within 8¢ limit) is liquid."""
+    m = _market(yes_ask=40, yes_bid=38)
+    assert _is_liquid(m) is True
+
+
+def test_is_liquid_spread_at_limit_passes():
+    """A spread exactly equal to MAX_BID_ASK_SPREAD_CENTS is still liquid."""
+    from src.config import settings
+    m = _market(yes_ask=40 + settings.MAX_BID_ASK_SPREAD_CENTS, yes_bid=40)
+    assert _is_liquid(m) is True
+
+
+def test_is_liquid_spread_one_over_limit_fails():
+    """A spread of MAX+1 should fail."""
+    from src.config import settings
+    m = _market(yes_ask=40 + settings.MAX_BID_ASK_SPREAD_CENTS + 1, yes_bid=40)
+    assert _is_liquid(m) is False
+
+
+def test_is_liquid_wide_spread_fails():
+    """A 20¢ spread is far above the 8¢ limit."""
+    m = _market(yes_ask=50, yes_bid=30)  # spread = 20
+    assert _is_liquid(m) is False
+
+
+def test_is_liquid_missing_yes_bid_skips_spread_check():
+    """If yes_bid is None (no market data), spread check is skipped — still liquid."""
+    m = _market(yes_ask=40)
+    m.yes_bid = None
+    assert _is_liquid(m) is True
+
+
+def test_is_liquid_open_interest_above_min_passes():
+    """open_interest above MIN_OPEN_INTEREST when it's > 0 passes."""
+    from src.config import settings as s
+    original = s.MIN_OPEN_INTEREST
+    s.MIN_OPEN_INTEREST = 100
+    try:
+        m = _market(yes_ask=40, yes_bid=38, open_interest=200)
+        assert _is_liquid(m) is True
+    finally:
+        s.MIN_OPEN_INTEREST = original
+
+
+def test_is_liquid_open_interest_below_min_fails():
+    """open_interest below MIN_OPEN_INTEREST when it's > 0 fails."""
+    from src.config import settings as s
+    original = s.MIN_OPEN_INTEREST
+    s.MIN_OPEN_INTEREST = 100
+    try:
+        m = _market(yes_ask=40, yes_bid=38, open_interest=50)
+        assert _is_liquid(m) is False
+    finally:
+        s.MIN_OPEN_INTEREST = original
+
+
+def test_is_liquid_min_open_interest_zero_disables_check():
+    """When MIN_OPEN_INTEREST=0 (default), open_interest=1 should still pass."""
+    from src.config import settings as s
+    original = s.MIN_OPEN_INTEREST
+    s.MIN_OPEN_INTEREST = 0
+    try:
+        m = _market(yes_ask=40, yes_bid=38, open_interest=1)
+        assert _is_liquid(m) is True
+    finally:
+        s.MIN_OPEN_INTEREST = original
+
+
+def test_is_liquid_open_interest_none_skips_check():
+    """If open_interest is None (not returned by API), the check is skipped."""
+    from src.config import settings as s
+    original = s.MIN_OPEN_INTEREST
+    s.MIN_OPEN_INTEREST = 1000
+    try:
+        m = _market(yes_ask=40, yes_bid=38, open_interest=None)
+        assert _is_liquid(m) is True
+    finally:
+        s.MIN_OPEN_INTEREST = original
+
+
+# ---------------------------------------------------------------------------
+# Liquidity filter — integration (cycle-level)
+# ---------------------------------------------------------------------------
+
+def test_cycle_skips_wide_spread_market(tmp_path):
+    """
+    A market with a 20¢ bid-ask spread should be skipped before any modelling.
+    The ensemble should never be fetched for it.
+    """
+    bot = _make_bot(tmp_path)
+    # yes_bid=30, yes_ask=50 → spread=20 > 8¢ default limit
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=50, yes_bid=30)
+    ]
+
+    with patch("src.main.fetch_ensemble") as mock_ens, \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+        mock_ens.assert_not_called()
+
+    assert len(bot._logger.get_all_trades()) == 0
+
+
+def test_cycle_trades_narrow_spread_market(tmp_path):
+    """
+    A market with a 2¢ spread passes the liquidity filter.
+    With a strong ensemble edge the trade should execute.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35, yes_bid=33)  # spread=2
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    assert len(bot._logger.get_all_trades()) == 1
+
+
+def test_cycle_liquid_and_illiquid_markets_independently(tmp_path):
+    """
+    Two markets: one with a 20¢ spread (skipped), one with a 2¢ spread (traded).
+    Only the liquid market should execute.
+    """
+    bot = _make_bot(tmp_path)
+    bot._client.get_markets.return_value = [
+        _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=50, yes_bid=30),  # spread=20 → skip
+        _market(ticker="KXHIGHNY-26JUL15-B77.5",  yes_ask=35, yes_bid=33),  # spread=2 → trade
+    ]
+    bot._client.get_orderbook.side_effect = Exception("skip")
+
+    def ensemble_for_city(lat, lon, *args, **kwargs):
+        return _ensemble_all_in_bracket(77.0, 78.0)   # NYC bracket — always strong edge
+
+    with patch("src.main.fetch_ensemble", side_effect=ensemble_for_city), \
+         patch("src.main.fetch_multiple_metars", return_value={}):
+        bot._run_cycle()
+
+    trades = bot._logger.get_all_trades()
+    assert len(trades) == 1
+    assert "NY" in trades[0].ticker
+
+
+def test_cycle_skips_low_open_interest_market(tmp_path):
+    """
+    When MIN_OPEN_INTEREST > 0, a market below the threshold is skipped.
+    """
+    from src.config import settings as s
+    original = s.MIN_OPEN_INTEREST
+    s.MIN_OPEN_INTEREST = 100
+
+    try:
+        bot = _make_bot(tmp_path)
+        bot._client.get_markets.return_value = [
+            _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35, yes_bid=33,
+                    open_interest=50)  # below 100 minimum
+        ]
+
+        with patch("src.main.fetch_ensemble") as mock_ens, \
+             patch("src.main.fetch_multiple_metars", return_value={}):
+            bot._run_cycle()
+            mock_ens.assert_not_called()
+
+        assert len(bot._logger.get_all_trades()) == 0
+    finally:
+        s.MIN_OPEN_INTEREST = original

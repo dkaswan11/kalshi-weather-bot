@@ -110,6 +110,53 @@ _ET = pytz.timezone("America/New_York")
 
 
 # ---------------------------------------------------------------------------
+# Liquidity filter
+# ---------------------------------------------------------------------------
+
+def _is_liquid(market: MarketInfo) -> bool:
+    """
+    Return True if the market passes minimum liquidity requirements.
+
+    Two checks:
+    1. Bid-ask spread: yes_ask - yes_bid <= settings.MAX_BID_ASK_SPREAD_CENTS.
+       Wide spreads mean the market is thinly traded. Entering a 20¢-wide
+       spread costs you real edge even before fees — you're paying an implicit
+       premium above fair value.
+
+    2. Open interest: if settings.MIN_OPEN_INTEREST > 0 and the market
+       reports open interest, require at least that many contracts.
+       MIN_OPEN_INTEREST=0 (default) disables this check entirely.
+
+    Why skip silently (return False) rather than raise? Thin markets are
+    routine — they just don't deserve a bet. Callers log a debug message.
+    """
+    yes_bid = market.yes_bid
+    yes_ask = market.yes_ask
+
+    if yes_bid is not None and yes_ask is not None:
+        spread = yes_ask - yes_bid
+        if spread > settings.MAX_BID_ASK_SPREAD_CENTS:
+            logger.debug(
+                "_is_liquid: %s YES spread %d¢ exceeds max %d¢ — skipping",
+                market.ticker, spread, settings.MAX_BID_ASK_SPREAD_CENTS,
+            )
+            return False
+
+    if (
+        settings.MIN_OPEN_INTEREST > 0
+        and market.open_interest is not None
+        and market.open_interest < settings.MIN_OPEN_INTEREST
+    ):
+        logger.debug(
+            "_is_liquid: %s open_interest %d < min %d — skipping",
+            market.ticker, market.open_interest, settings.MIN_OPEN_INTEREST,
+        )
+        return False
+
+    return True
+
+
+# ---------------------------------------------------------------------------
 # TradingBot — encapsulates state and per-cycle logic
 # ---------------------------------------------------------------------------
 
@@ -260,6 +307,14 @@ class TradingBot:
         no_ask  = market.no_ask
         if yes_ask is None or no_ask is None:
             logger.debug("_process_market: %s has no ask prices, skipping", market.ticker)
+            return False
+
+        # Liquidity filter — skip wide-spread or thin-volume markets.
+        if not _is_liquid(market):
+            logger.info(
+                "_process_market: %s failed liquidity filter (spread or open_interest)",
+                market.ticker,
+            )
             return False
 
         # METAR — extract obs here so it's available for the probability update below.

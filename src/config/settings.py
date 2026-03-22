@@ -92,6 +92,15 @@ MIN_BANKROLL_CENTS: int = int(STARTING_BANKROLL_CENTS * 0.70)   # 70% floor
 KELLY_FRACTION: float       = _get_float("KELLY_FRACTION", 0.25)       # quarter-Kelly
 MIN_EDGE_THRESHOLD: float   = _get_float("MIN_EDGE_THRESHOLD", 0.08)    # 8% edge required
 
+# Liquidity filters — markets that fail these are skipped before any modelling.
+# MAX_BID_ASK_SPREAD_CENTS: YES bid-ask spread wider than this → skip.
+#   Wide spreads mean low activity and large fill uncertainty.
+#   8¢ is chosen to exclude thinly traded markets while allowing normal liquidity.
+# MIN_OPEN_INTEREST: open-interest contracts below this → skip.
+#   0 = disabled (no minimum enforced). Set >0 to require proven trading activity.
+MAX_BID_ASK_SPREAD_CENTS: int = _get_int("MAX_BID_ASK_SPREAD_CENTS", 8)
+MIN_OPEN_INTEREST: int        = _get_int("MIN_OPEN_INTEREST", 0)         # 0 = disabled
+
 # Correlated exposure: cities within 300 miles share this cap
 MAX_CORRELATED_EXPOSURE_CENTS: int = int(STARTING_BANKROLL_CENTS * 0.10)  # 10%
 

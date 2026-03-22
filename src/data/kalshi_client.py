@@ -50,6 +50,7 @@ class MarketInfo:
     no_bid: Optional[int]
     no_ask: Optional[int]
     close_time: Optional[str]
+    open_interest: Optional[int] = None   # total contracts traded (if available)
 
 
 @dataclass
@@ -172,6 +173,12 @@ class KalshiClient:
             )
             page = response.markets or []
             for m in page:
+                # open_interest: try common SDK attribute names; falls back to None
+                # if the field is absent (depends on Kalshi SDK version).
+                oi = (
+                    getattr(m, "open_interest", None)
+                    or getattr(m, "volume", None)
+                )
                 markets.append(MarketInfo(
                     ticker=m.ticker or "",
                     event_ticker=m.event_ticker or "",
@@ -184,6 +191,7 @@ class KalshiClient:
                     no_bid=m.no_bid,
                     no_ask=m.no_ask,
                     close_time=str(m.close_time) if m.close_time else None,
+                    open_interest=int(oi) if oi is not None else None,
                 ))
             cursor = response.cursor
             # If there's no cursor or the page was empty, we've reached the end.
