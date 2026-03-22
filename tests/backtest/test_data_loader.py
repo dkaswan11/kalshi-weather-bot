@@ -50,8 +50,8 @@ def test_parse_ticker_whole_number_bracket():
 
 
 def test_parse_ticker_nyc():
-    """City suffix NY0 → new_york."""
-    result = parse_ticker("KXHIGHNY0-24AUG01-B85.5")
+    """City suffix NY → new_york."""
+    result = parse_ticker("KXHIGHNY-24AUG01-B85.5")
     assert result is not None
     assert result["city"] == "new_york"
 

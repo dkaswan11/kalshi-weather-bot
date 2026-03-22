@@ -311,7 +311,7 @@ def test_cycle_continues_when_ensemble_fetch_fails(tmp_path):
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
         _market(ticker="KXHIGHCHI-26JUL15-B72.5"),
-        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=30, no_ask=70),
+        _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=30, no_ask=70),
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
@@ -383,7 +383,7 @@ def test_cycle_processes_multiple_markets_independently(tmp_path):
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
         _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),  # strong edge
-        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=52, no_ask=50),  # no edge
+        _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=52, no_ask=50),  # no edge
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 
@@ -662,7 +662,7 @@ def test_halt_mid_cycle_stops_remaining_markets(tmp_path):
     bot = _make_bot(tmp_path)
     bot._client.get_markets.return_value = [
         _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35),
-        _market(ticker="KXHIGHNY0-26JUL15-B77.5", yes_ask=35),
+        _market(ticker="KXHIGHNY-26JUL15-B77.5", yes_ask=35),
     ]
     bot._client.get_orderbook.side_effect = Exception("skip")
 

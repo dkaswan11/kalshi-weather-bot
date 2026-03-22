@@ -68,7 +68,11 @@ class MetarObservation:
 
         raw_time = record.get("obsTime") or record.get("reportTime", "")
         try:
-            obs_time = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+            # API may return either an ISO-8601 string or a Unix epoch integer.
+            if isinstance(raw_time, (int, float)):
+                obs_time = datetime.fromtimestamp(raw_time, tz=timezone.utc)
+            else:
+                obs_time = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
         except (ValueError, AttributeError):
             obs_time = datetime.now(timezone.utc)
             logger.warning("Could not parse METAR obs_time %r for %s", raw_time, station_id)

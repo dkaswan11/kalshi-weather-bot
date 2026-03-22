@@ -105,6 +105,17 @@ def test_from_api_record_handles_bad_time_gracefully():
     assert isinstance(obs.obs_time, datetime)
 
 
+def test_from_api_record_handles_unix_timestamp():
+    """obsTime as a Unix epoch integer (e.g. 1774189740) should parse correctly."""
+    unix_ts = 1774189740  # 2026-03-22 ~00:09 UTC
+    obs = MetarObservation.from_api_record(
+        _make_metar_record(obsTime=unix_ts)
+    )
+    assert isinstance(obs.obs_time, datetime)
+    assert obs.obs_time.tzinfo is not None   # must be timezone-aware
+    assert obs.obs_time.year == 2026
+
+
 # ---------------------------------------------------------------------------
 # fetch_metar
 # ---------------------------------------------------------------------------

@@ -90,7 +90,7 @@ CITY_SUFFIX_MAP: dict[str, str] = {
     "TLV":   "las_vegas",
     "PHIL":  "philadelphia",
     "TSATX": "san_antonio",
-    "NY0":   "new_york",
+    "NY":    "new_york",
 }
 
 # Backwards-compatibility alias (tests and external code may import CITY_CODE_MAP).
@@ -114,7 +114,7 @@ ALL_WEATHER_SERIES: list[str] = [
     "KXHIGHTLV",    # Las Vegas
     "KXHIGHPHIL",   # Philadelphia
     "KXHIGHTSATX",  # San Antonio
-    "KXHIGHNY0",    # New York
+    "KXHIGHNY",     # New York
 ]
 
 # City → (lat, lon) — duplicated from risk_manager so data_loader has no strategy import.
