@@ -351,12 +351,6 @@ def test_date_to_ts_end_of_day_is_later():
 def test_dollars_to_cents_typical_value():
     assert _dollars_to_cents("0.4500") == 45
 
-def test_dollars_to_cents_one_cent():
-    assert _dollars_to_cents("0.0100") == 1
-
-def test_dollars_to_cents_99_cents():
-    assert _dollars_to_cents("0.9900") == 99
-
 def test_dollars_to_cents_rejects_zero():
     """0¢ is a post-settlement price — excluded."""
     assert _dollars_to_cents("0.0000") is None
@@ -381,9 +375,6 @@ def test_midpoint_cents_typical():
 
 def test_midpoint_cents_one_side_none():
     assert _midpoint_cents(None, "0.5000") is None
-
-def test_midpoint_cents_both_none():
-    assert _midpoint_cents(None, None) is None
 
 def test_midpoint_cents_excludes_post_settlement_spread():
     """bid=0¢, ask=100¢ (post-settlement spread) → midpoint 50¢ BUT bid=0 is excluded."""

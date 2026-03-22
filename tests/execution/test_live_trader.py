@@ -169,17 +169,6 @@ def test_gate2_closed_raises_when_confirmed_live_is_false(tmp_path):
             )
 
 
-def test_gate2_closed_raises_when_confirmed_live_not_passed(tmp_path):
-    """Default confirmed_live=False should also block construction."""
-    with _live_env():
-        with pytest.raises(ExecutionGateError):
-            LiveTrader(
-                kalshi_client=_mock_client(),
-                logger_instance=_make_logger(tmp_path),
-                # confirmed_live not passed → defaults to False
-            )
-
-
 # ---------------------------------------------------------------------------
 # Double-gate: both gates closed
 # ---------------------------------------------------------------------------

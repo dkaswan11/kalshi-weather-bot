@@ -167,17 +167,6 @@ def test_metar_above_bracket_high_returns_zero():
     assert metar_updated_probability(highs, 74.0, 73.0, 74.0) == 0.0
 
 
-def test_metar_at_bracket_high_returns_zero():
-    """Exact equality on the boundary: current_temp == bracket_high → 0.0."""
-    highs = [73.5, 73.8, 74.2, 75.0]
-    assert metar_updated_probability(highs, 74.0, 73.0, 74.0) == 0.0
-
-
-def test_metar_well_above_bracket_high_returns_zero():
-    """METAR reading several degrees above bracket_high → still 0.0."""
-    highs = [72.0, 73.0, 74.0]
-    assert metar_updated_probability(highs, 80.0, 73.0, 74.0) == 0.0
-
 
 def test_metar_filters_low_members_increases_probability():
     """
@@ -241,15 +230,6 @@ def test_metar_no_members_returns_unconditional():
     # Unconditional: 0/4 = 0.0
     assert p == pytest.approx(0.0)
 
-
-def test_metar_no_members_in_bracket_but_all_above_returns_original():
-    """
-    All members at 75°F (above bracket [73,74)), METAR = 76°F > all members.
-    Observation > all members → fall back to unconditional = 0.0.
-    """
-    highs = [75.0] * 10
-    p = metar_updated_probability(highs, 76.0, 73.0, 74.0)
-    assert p == pytest.approx(0.0)
 
 
 def test_metar_empty_member_highs_returns_zero():

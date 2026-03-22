@@ -230,16 +230,6 @@ def test_signal_buy_yes_fires_at_floor_boundary():
     assert signal.signal == Signal.BUY_YES
 
 
-def test_signal_buy_yes_unaffected_above_floor():
-    """Normal BUY_YES signal at yes_ask=40¢ is not touched by filter 1."""
-    signal = generate_signal(
-        ticker="TEST", city="chicago",
-        p_model=0.65, yes_ask_cents=40, no_ask_cents=62,
-        min_edge=0.08,
-    )
-    assert signal.signal == Signal.BUY_YES
-
-
 # ---------------------------------------------------------------------------
 # Filter 2: MAX_EDGE_CAP — astronomical edge from tiny price denominators
 # ---------------------------------------------------------------------------

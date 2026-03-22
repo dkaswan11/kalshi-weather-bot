@@ -54,20 +54,11 @@ def _mock_response(data, status_code: int = 200) -> MagicMock:
 # celsius_to_fahrenheit
 # ---------------------------------------------------------------------------
 
-def test_celsius_to_fahrenheit_freezing():
-    assert celsius_to_fahrenheit(0.0) == 32.0
-
-
-def test_celsius_to_fahrenheit_boiling():
-    assert celsius_to_fahrenheit(100.0) == 212.0
-
-
-def test_celsius_to_fahrenheit_body_temp():
-    assert celsius_to_fahrenheit(37.0) == 98.6
-
-
-def test_celsius_to_fahrenheit_negative():
-    assert celsius_to_fahrenheit(-40.0) == -40.0
+def test_celsius_to_fahrenheit():
+    assert celsius_to_fahrenheit(0.0) == 32.0      # freezing
+    assert celsius_to_fahrenheit(100.0) == 212.0   # boiling
+    assert celsius_to_fahrenheit(37.0) == pytest.approx(98.6)  # body temp
+    assert celsius_to_fahrenheit(-40.0) == -40.0   # negative / crossover
 
 
 # ---------------------------------------------------------------------------

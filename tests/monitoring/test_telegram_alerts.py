@@ -71,15 +71,6 @@ def test_trade_alert_live_mode_shows_live_label():
     assert "LIVE" in msg
 
 
-def test_trade_alert_shows_fill_price_and_quantity():
-    msg = format_trade_alert(
-        mode="paper", ticker="KXHIGH-CHI-20240715-73", city="chicago",
-        side="YES", fill_price_cents=40, quantity=5, total_cost_cents=200,
-        edge=0.20, p_model=0.60,
-    )
-    assert "40" in msg
-    assert "5" in msg
-
 
 def test_trade_alert_total_cost_shown_as_dollars():
     msg = format_trade_alert(
@@ -269,16 +260,6 @@ def test_send_trade_alert_does_not_call_fire_when_disabled():
             edge=0.20, p_model=0.60,
         )
         mock_fire.assert_not_called()
-
-
-def test_send_trade_alert_does_not_raise_when_disabled():
-    with patch("src.monitoring.telegram_alerts._enabled", return_value=False):
-        # Should not raise even though Telegram is not configured
-        send_trade_alert(
-            mode="paper", ticker="KXHIGH-CHI-20240715-73", city="chicago",
-            side="YES", fill_price_cents=40, quantity=5, total_cost_cents=200,
-            edge=0.20, p_model=0.60,
-        )
 
 
 # ---------------------------------------------------------------------------

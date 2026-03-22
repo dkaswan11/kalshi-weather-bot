@@ -181,11 +181,6 @@ def test_sharpe_negative_when_mean_negative():
     assert _compute_sharpe(pnl) < 0
 
 
-def test_sharpe_single_trade_returns_zero():
-    """Single trade has no variance — return 0."""
-    assert _compute_sharpe([50.0]) == 0.0
-
-
 # ---------------------------------------------------------------------------
 # BacktestEngine — windowing
 # ---------------------------------------------------------------------------

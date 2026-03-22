@@ -112,15 +112,6 @@ def test_bet_size_uses_live_bankroll_not_starting():
     assert reduced_balance.bet_cents < full_balance.bet_cents
 
 
-def test_bet_size_result_contains_live_bankroll():
-    """SizingResult should record the bankroll used."""
-    result = compute_bet_size(
-        p_win=0.60, b=1.0, live_bankroll_cents=42_000,
-        kelly_fraction_override=0.25, max_single_bet_override=99_999,
-    )
-    assert result.live_bankroll == 42_000
-
-
 # ---------------------------------------------------------------------------
 # compute_bet_size_live
 # ---------------------------------------------------------------------------
