@@ -136,6 +136,10 @@ class TradeRequest:
     city: str       # lowercase, matches CITY_COORDS keys
     side: str       # "YES" or "NO"
     cost_cents: int # total cost of the proposed trade
+    # Set True for guaranteed trades — bypasses MAX_SINGLE_BET_CENTS.
+    # Guaranteed outcomes use 50% bankroll sizing, which intentionally
+    # exceeds the per-bet Kelly cap. Total exposure cap still applies.
+    skip_single_bet_check: bool = False
 
 
 @dataclass
@@ -214,8 +218,9 @@ def check_trade(request: TradeRequest, portfolio: Portfolio) -> RiskDecision:
         logger.warning(reason)
         return RiskDecision(approved=False, reason=reason, is_pause=True)
 
-    # 5. Single bet size.
-    if request.cost_cents > settings.MAX_SINGLE_BET_CENTS:
+    # 5. Single bet size (skipped for guaranteed trades — they use 50% bankroll
+    #    sizing by design, which intentionally exceeds the Kelly per-bet cap).
+    if not request.skip_single_bet_check and request.cost_cents > settings.MAX_SINGLE_BET_CENTS:
         reason = (
             f"REJECTED: single bet of {request.cost_cents}¢ exceeds "
             f"MAX_SINGLE_BET_CENTS ({settings.MAX_SINGLE_BET_CENTS}¢). "

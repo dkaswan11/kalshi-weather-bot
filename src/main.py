@@ -58,14 +58,17 @@ from src.execution.paper_trader import PaperTrader, FillResult
 from src.execution.live_trader import LiveTrader, ExecutionGateError
 from src.execution.trade_logger import TradeLogger
 from src.monitoring.telegram_alerts import (
-    send_trade_alert, send_daily_summary, send_error_alert,
+    send_trade_alert, send_daily_summary, send_error_alert, send_guaranteed_alert,
 )
 from src.strategy.position_sizer import compute_bet_size, SizingResult
 from src.strategy.probability import bracket_probability, metar_updated_probability
 from src.strategy.risk_manager import (
     check_trade, Portfolio, Position, TradeRequest, RiskDecision, CITY_COORDS,
 )
-from src.strategy.signals import generate_signal, Signal, calculate_ev, calculate_ev_no
+from src.strategy.signals import (
+    generate_signal, Signal, TradeSignal, EVResult,
+    calculate_ev, calculate_ev_no, check_metar_guarantee, MAKER_FEE_RATE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,29 +77,29 @@ logger = logging.getLogger(__name__)
 # Adaptive cycle interval
 # ---------------------------------------------------------------------------
 
-def _cycle_interval_seconds(now_et: datetime) -> int:
+def _cycle_interval_seconds(
+    now_et: datetime,
+    near_threshold: bool = False,
+) -> int:
     """
     Return how long to sleep after this cycle, based on the current ET hour.
 
-    Three windows:
-      OVERNIGHT  (00:00 – OVERNIGHT_END_HOUR)    → long interval
+    Four windows (highest priority first):
+      FIXED      (CYCLE_INTERVAL_SECONDS > 0) → explicit override from .env
+      NEAR_THRESHOLD                           → 30s fastest tier
+      OVERNIGHT  (00:00 – OVERNIGHT_END_HOUR)  → long interval
       NORMAL     (OVERNIGHT_END_HOUR – PRE_CLOSE_START_HOUR) → medium interval
-      PRE_CLOSE  (PRE_CLOSE_START_HOUR – 24:00)  → short interval
+      PRE_CLOSE  (PRE_CLOSE_START_HOUR – 24:00) → short interval
 
-    Why different rates?
-      - Overnight: weather markets exist but price discovery is slow and
-        bid-ask spreads widen. Scanning every 15 minutes is sufficient.
-      - Normal business hours: 5-minute cadence catches new edges without
-        hammering the API.
-      - Pre-close: temperature is being confirmed by afternoon METARs,
-        market prices move fast, and METAR conditional updates become the
-        dominant signal. 90-second cadence captures these windows.
-
-    If settings.CYCLE_INTERVAL_SECONDS is non-zero, it overrides the
-    adaptive schedule entirely (backward-compatible fixed-interval mode).
+    near_threshold=True fires when any city METAR is within
+    THRESHOLD_PROXIMITY_F degrees of an active bracket threshold AND the
+    market hasn't yet repriced to ≥ 95¢. This catches the brief window
+    around midnight or late evening when temperatures cross thresholds
+    but the market is slow to react.
 
     Args:
-        now_et: Current time in Eastern Time (timezone-aware datetime).
+        now_et:        Current time in Eastern Time (timezone-aware datetime).
+        near_threshold: True if any market is within proximity of a threshold.
 
     Returns:
         Number of seconds to sleep.
@@ -104,6 +107,15 @@ def _cycle_interval_seconds(now_et: datetime) -> int:
     # Fixed override takes priority (set in .env as CYCLE_INTERVAL_SECONDS=N).
     if settings.CYCLE_INTERVAL_SECONDS > 0:
         return settings.CYCLE_INTERVAL_SECONDS
+
+    # Fastest tier: a city is within THRESHOLD_PROXIMITY_F°F of a bracket edge
+    # and the market hasn't repriced — guaranteed trade window may be opening.
+    if near_threshold:
+        interval = settings.THRESHOLD_PROXIMITY_INTERVAL_SECONDS
+        logger.debug(
+            "_cycle_interval_seconds: near threshold → %ds fastest tier", interval,
+        )
+        return interval
 
     hour = now_et.hour
 
@@ -238,6 +250,51 @@ class TradeCandidate:
     sizing:       "SizingResult"
     p_model:      float
     edge:         float
+    # Guaranteed-trade metadata — only populated when a METAR observation
+    # physically locks one side before ensemble analysis runs.
+    is_guaranteed:       bool          = False
+    available_contracts: int           = 0    # orderbook depth at ≤ GUARANTEED_MAX_PRICE_CENTS
+    current_temp_f:      Optional[float] = None  # METAR temp that triggered the lock
+
+
+def _available_guaranteed_depth(
+    orderbook: Orderbook,
+    side: str,
+    max_price_cents: int,
+) -> tuple[int, int]:
+    """
+    Return (total_cents_available, contract_count) for guaranteed trades.
+
+    Computes how much of the guaranteed side we can buy at prices ≤ max_price_cents.
+
+    In Kalshi's complementary market:
+      - yes_levels = YES bid prices (people offering to buy YES)
+      - no_levels  = NO bid prices  (people offering to buy NO)
+
+    To BUY NO at ≤ max_price:   NO ask = 100 - YES bid ≤ max_price
+                                → YES bid ≥ (100 - max_price)
+                                → sum over yes_levels where price ≥ threshold
+
+    To BUY YES at ≤ max_price:  YES ask = 100 - NO bid ≤ max_price
+                                → NO bid ≥ (100 - max_price)
+                                → sum over no_levels where price ≥ threshold
+
+    Returns (total notional cents available, total contract count).
+    """
+    min_counter = 100 - max_price_cents  # e.g. max_price=95 → min_counter=5
+
+    if side == "NO":
+        levels = [(100 - price, qty)
+                  for price, qty in orderbook.yes_levels
+                  if price >= min_counter]
+    else:  # YES
+        levels = [(100 - price, qty)
+                  for price, qty in orderbook.no_levels
+                  if price >= min_counter]
+
+    total_cents = sum(ask * qty for ask, qty in levels)
+    total_contracts = sum(qty for _, qty in levels)
+    return total_cents, total_contracts
 
 
 def _best_per_city_date(candidates: list[TradeCandidate]) -> list[TradeCandidate]:
@@ -292,6 +349,7 @@ class TradingBot:
         self._stop = False          # set True by signal handler
         self._halt = False          # set True by drawdown kill switch
         self._last_summary_date: Optional[date] = None
+        self._near_threshold: bool = False  # set True when METAR is within 3°F of a bracket edge
 
         # Ensemble cache — keyed by (lat, lon), cleared at the start of each
         # cycle. The ensemble only changes every 6–12 hours (GFS/ECMWF model
@@ -340,7 +398,7 @@ class TradingBot:
             # Sleep in small increments so Ctrl+C is responsive.
             # Use adaptive interval based on ET time of day.
             now_et = datetime.now(_ET)
-            interval = _cycle_interval_seconds(now_et)
+            interval = _cycle_interval_seconds(now_et, near_threshold=self._near_threshold)
             logger.info("TradingBot: sleeping %ds until next cycle", interval)
             self._interruptible_sleep(interval)
 
@@ -375,6 +433,9 @@ class TradingBot:
         # Batch-fetch METARs for all unique cities in this cycle.
         metars = self._fetch_metars_for_markets(markets)
         logger.info("TradingBot: fetched %d METARs", len(metars))
+
+        # Update threshold-proximity flag for next cycle's sleep interval.
+        self._near_threshold = self._check_near_threshold(markets, metars)
 
         # Check open positions for early-exit conditions before evaluating new ones.
         # This also warms the ensemble cache for cities with open positions,
@@ -466,6 +527,21 @@ class TradingBot:
             logger.debug("_evaluate_market: %s has no ask prices, skipping", market.ticker)
             return None
 
+        # METAR — resolved before liquidity/ensemble so guarantee check can short-circuit.
+        icao = CITY_TO_ICAO.get(city)
+        obs: Optional[MetarObservation] = metars.get(icao) if icao else None
+
+        # Guaranteed-outcome check: if the current METAR temperature already makes
+        # one side of the bracket physically certain, skip the entire ensemble
+        # pipeline and size aggressively (50% bankroll, capped by orderbook depth).
+        if obs is not None:
+            guarantee = check_metar_guarantee(obs.temp_f, low_f, high_f)
+            if guarantee is not None:
+                return self._build_guaranteed_candidate(
+                    market, city, target_dt, low_f, high_f,
+                    obs, guarantee, yes_ask, no_ask,
+                )
+
         # Liquidity filter — skip wide-spread or thin-volume markets.
         if not _is_liquid(market):
             logger.info(
@@ -473,10 +549,6 @@ class TradingBot:
                 market.ticker,
             )
             return None
-
-        # METAR — extract obs here so it's available for the probability update below.
-        icao = CITY_TO_ICAO.get(city)
-        obs: Optional[MetarObservation] = metars.get(icao) if icao else None
 
         # Ensemble forecast → bracket probability.
         coords = CITY_COORDS.get(city)
@@ -595,24 +667,233 @@ class TradingBot:
         fill = self._trader.execute(trade_signal, sizing, orderbook)
 
         balance_after = fill.balance_after_cents  # None in live mode
-        send_trade_alert(
-            mode=fill.mode,
-            ticker=fill.ticker,
-            city=fill.city,
-            side=fill.side,
-            fill_price_cents=fill.fill_price_cents,
-            quantity=fill.quantity,
-            total_cost_cents=fill.total_cost_cents,
-            edge=fill.edge,
-            p_model=fill.p_model,
-            balance_after_cents=balance_after,
-            order_id=fill.order_id,
-        )
+
+        if candidate.is_guaranteed:
+            # Guaranteed trades get a distinct 🔒 alert with METAR + bracket context.
+            parsed = parse_ticker(market.ticker)
+            low_f  = parsed["bracket_low"]  if parsed else 0.0
+            high_f = parsed["bracket_high"] if parsed else 0.0
+            send_guaranteed_alert(
+                mode=fill.mode,
+                ticker=fill.ticker,
+                city=fill.city,
+                side=fill.side,
+                signal_type=trade_signal.signal.value,
+                fill_price_cents=fill.fill_price_cents,
+                quantity=fill.quantity,
+                total_cost_cents=fill.total_cost_cents,
+                current_temp_f=candidate.current_temp_f or 0.0,
+                bracket_low=low_f,
+                bracket_high=high_f,
+                available_contracts=candidate.available_contracts,
+                balance_after_cents=balance_after,
+                order_id=fill.order_id,
+            )
+        else:
+            send_trade_alert(
+                mode=fill.mode,
+                ticker=fill.ticker,
+                city=fill.city,
+                side=fill.side,
+                fill_price_cents=fill.fill_price_cents,
+                quantity=fill.quantity,
+                total_cost_cents=fill.total_cost_cents,
+                edge=fill.edge,
+                p_model=fill.p_model,
+                balance_after_cents=balance_after,
+                order_id=fill.order_id,
+            )
 
         logger.info(
-            "TradingBot: EXECUTED %s %s %d×%d¢ (trade_id=%d)",
+            "TradingBot: EXECUTED %s %s %d×%d¢ (trade_id=%d)%s",
             fill.ticker, fill.side, fill.quantity, fill.fill_price_cents, fill.trade_id,
+            " [GUARANTEED]" if candidate.is_guaranteed else "",
         )
+
+    # ------------------------------------------------------------------
+    # Guaranteed-trade helpers
+    # ------------------------------------------------------------------
+
+    def _build_guaranteed_candidate(
+        self,
+        market: MarketInfo,
+        city: str,
+        target_dt: str,
+        low_f: float,
+        high_f: float,
+        obs: MetarObservation,
+        guarantee: Signal,
+        yes_ask: int,
+        no_ask: int,
+    ) -> Optional[TradeCandidate]:
+        """
+        Build a TradeCandidate for a physically-certain outcome.
+
+        Called when check_metar_guarantee() fires — before ensemble analysis.
+        Skips Kelly sizing and uses GUARANTEED_SIZING_FRACTION of bankroll
+        instead, capped by MAX_TOTAL_EXPOSURE_CENTS and available orderbook depth.
+
+        Args:
+            guarantee: Signal.GUARANTEED_NO or Signal.GUARANTEED_YES
+        """
+        side  = "NO"  if guarantee == Signal.GUARANTEED_NO  else "YES"
+        price = no_ask if side == "NO" else yes_ask
+
+        # Fetch orderbook to check how many contracts are available at
+        # a reasonable price (≤ GUARANTEED_MAX_PRICE_CENTS).
+        orderbook: Optional[Orderbook] = None
+        try:
+            orderbook = self._client.get_orderbook(market.ticker)
+        except Exception as exc:
+            logger.warning(
+                "%s: orderbook fetch for guaranteed trade failed — %s", market.ticker, exc
+            )
+
+        available_cents     = 0
+        available_contracts = 0
+        if orderbook is not None:
+            available_cents, available_contracts = _available_guaranteed_depth(
+                orderbook, side, settings.GUARANTEED_MAX_PRICE_CENTS
+            )
+
+        if available_cents <= 0:
+            logger.info(
+                "%s: GUARANTEED_%s fired (temp=%.1f°F ≥ bracket_high=%.0f) "
+                "but no contracts available at ≤%d¢ — skipping",
+                market.ticker, side, obs.temp_f, high_f,
+                settings.GUARANTEED_MAX_PRICE_CENTS,
+            )
+            return None
+
+        # Sizing: 50% of bankroll, capped at max exposure and available liquidity.
+        bankroll   = self._current_bankroll()
+        base_size  = int(bankroll * settings.GUARANTEED_SIZING_FRACTION)
+        bet_cents  = min(base_size, settings.MAX_TOTAL_EXPOSURE_CENTS, available_cents)
+
+        if bet_cents <= 0:
+            return None
+
+        # Build EVResult for the executor (uses ev.side and ev.cost_cents).
+        gross_win = 100 - price
+        fee       = gross_win * MAKER_FEE_RATE
+        net_win   = gross_win - fee
+        ev = EVResult(
+            side=side,
+            p_model=1.0,          # certain win
+            p_market=price / 100,
+            cost_cents=price,
+            gross_win_cents=gross_win,
+            net_win_cents=net_win,
+            ev_cents=net_win,     # EV = net_win since p=1.0
+            edge=net_win / price,
+            fee_cents=fee,
+        )
+
+        trade_signal = TradeSignal(
+            ticker=market.ticker,
+            city=city,
+            signal=guarantee,
+            ev=ev,
+            p_model=1.0,
+            market_yes_ask=yes_ask,
+            market_no_ask=no_ask,
+        )
+
+        sizing = SizingResult(
+            bet_cents=bet_cents,
+            kelly_fraction=1.0,       # N/A — guaranteed sizing bypasses Kelly
+            kelly_bet_cents=bet_cents,
+            live_bankroll=bankroll,
+            cap_reason="guaranteed",
+        )
+
+        # Enforce risk manager limits — total exposure, halt/pause checks.
+        # skip_single_bet_check=True because guaranteed sizing intentionally
+        # uses 50% bankroll, which exceeds the per-trade Kelly cap.
+        portfolio = self._build_portfolio()
+        risk_req  = TradeRequest(
+            ticker=market.ticker,
+            city=city,
+            side=side,
+            cost_cents=bet_cents,
+            skip_single_bet_check=True,
+        )
+        decision = check_trade(risk_req, portfolio)
+        if not decision.approved:
+            logger.info(
+                "%s: GUARANTEED_%s rejected by risk — %s", market.ticker, side, decision.reason
+            )
+            if decision.is_halt:
+                self._halt = True
+                send_error_alert(f"PERMANENT HALT: {decision.reason}")
+            return None
+
+        logger.info(
+            "%s: GUARANTEED_%s — temp=%.1f°F, bracket=[%.0f, %.0f), "
+            "depth=%d contracts / %d¢, sizing=%d¢",
+            market.ticker, side, obs.temp_f, low_f, high_f,
+            available_contracts, available_cents, bet_cents,
+        )
+
+        return TradeCandidate(
+            market=market,
+            city=city,
+            target_dt=target_dt,
+            trade_signal=trade_signal,
+            sizing=sizing,
+            p_model=1.0,
+            edge=ev.edge,
+            is_guaranteed=True,
+            available_contracts=available_contracts,
+            current_temp_f=obs.temp_f,
+        )
+
+    def _check_near_threshold(
+        self,
+        markets: list[MarketInfo],
+        metars: dict[str, MetarObservation],
+    ) -> bool:
+        """
+        Return True if any city's METAR is within THRESHOLD_PROXIMITY_F degrees
+        of an active bracket threshold AND the market hasn't already repriced.
+
+        This triggers the 30-second cycle tier so the bot can catch guaranteed
+        trades before the market prices in the certainty.
+
+        A market is considered "not yet repriced" if yes_ask is between 5¢ and 95¢
+        — outside that range the market has already closed one side out.
+        """
+        for market in markets:
+            parsed = parse_ticker(market.ticker)
+            if not parsed:
+                continue
+
+            city = parsed["city"]
+            icao = CITY_TO_ICAO.get(city)
+            if not icao:
+                continue
+
+            obs = metars.get(icao)
+            if not obs:
+                continue
+
+            yes_ask = market.yes_ask
+            if yes_ask is None or yes_ask < 5 or yes_ask > 95:
+                continue  # already repriced or no data
+
+            low_f  = parsed["bracket_low"]
+            high_f = parsed["bracket_high"]
+            dist   = min(abs(obs.temp_f - low_f), abs(obs.temp_f - high_f))
+
+            if dist <= settings.THRESHOLD_PROXIMITY_F:
+                logger.debug(
+                    "_check_near_threshold: %s temp=%.1f°F within %.1f°F of "
+                    "bracket [%.0f, %.0f) — activating fast scan",
+                    city, obs.temp_f, dist, low_f, high_f,
+                )
+                return True
+
+        return False
 
     # ------------------------------------------------------------------
     # Portfolio snapshot

@@ -36,7 +36,10 @@ from src.data.metar_observer import MetarObservation
 from src.data.weather_ensemble import EnsembleForecast
 from src.execution.paper_trader import PaperTrader
 from src.execution.trade_logger import TradeLogger
-from src.main import TradingBot, _count_consecutive_losses, _is_liquid, _cycle_interval_seconds
+from src.main import (
+    TradingBot, _count_consecutive_losses, _is_liquid, _cycle_interval_seconds,
+    _available_guaranteed_depth,
+)
 from src.strategy.probability import BracketProbability
 
 
@@ -1645,3 +1648,168 @@ def test_cycle_uses_adaptive_interval_in_run_loop(tmp_path):
         s.CYCLE_INTERVAL_NORMAL_SECONDS,
         s.CYCLE_INTERVAL_PRE_CLOSE_SECONDS,
     )
+
+
+# ---------------------------------------------------------------------------
+# _cycle_interval_seconds — near-threshold tier
+# ---------------------------------------------------------------------------
+
+def test_cycle_interval_near_threshold_overrides_time_window():
+    """near_threshold=True always returns the fastest 30-second tier."""
+    from src.config import settings as s
+    original = s.CYCLE_INTERVAL_SECONDS
+    s.CYCLE_INTERVAL_SECONDS = 0  # use adaptive
+    try:
+        # Should be 30s regardless of ET hour
+        now_morning = datetime(2026, 7, 15, 8, 0, tzinfo=timezone.utc)
+        now_night   = datetime(2026, 7, 15, 2, 0, tzinfo=timezone.utc)
+        assert _cycle_interval_seconds(now_morning, near_threshold=True) == s.THRESHOLD_PROXIMITY_INTERVAL_SECONDS
+        assert _cycle_interval_seconds(now_night,   near_threshold=True) == s.THRESHOLD_PROXIMITY_INTERVAL_SECONDS
+    finally:
+        s.CYCLE_INTERVAL_SECONDS = original
+
+
+def test_cycle_interval_near_threshold_false_uses_normal_windows():
+    """near_threshold=False falls through to the normal time-window logic."""
+    from src.config import settings as s
+    original = s.CYCLE_INTERVAL_SECONDS
+    s.CYCLE_INTERVAL_SECONDS = 0
+    try:
+        now_overnight = datetime(2026, 7, 15, 3, 0, tzinfo=timezone.utc)
+        result = _cycle_interval_seconds(now_overnight, near_threshold=False)
+        assert result in (
+            s.CYCLE_INTERVAL_OVERNIGHT_SECONDS,
+            s.CYCLE_INTERVAL_NORMAL_SECONDS,
+            s.CYCLE_INTERVAL_PRE_CLOSE_SECONDS,
+        )
+    finally:
+        s.CYCLE_INTERVAL_SECONDS = original
+
+
+# ---------------------------------------------------------------------------
+# _available_guaranteed_depth
+# ---------------------------------------------------------------------------
+
+def _make_orderbook(yes_bids=None, no_bids=None):
+    return Orderbook(
+        ticker="KXHIGHCHI-26JUL15-B72.5",
+        yes_levels=yes_bids or [],
+        no_levels=no_bids or [],
+    )
+
+
+def test_available_depth_no_side_sums_yes_bids_above_min():
+    """Buying NO at ≤ 95¢ → YES bids ≥ 5¢ count."""
+    ob = _make_orderbook(yes_bids=[(10, 5), (3, 20)])  # 10¢ bid ok, 3¢ bid excluded (NO=97¢)
+    cents, contracts = _available_guaranteed_depth(ob, "NO", max_price_cents=95)
+    assert contracts == 5
+    assert cents == (100 - 10) * 5  # 90¢ × 5 = 450
+
+
+def test_available_depth_yes_side_sums_no_bids_above_min():
+    """Buying YES at ≤ 95¢ → NO bids ≥ 5¢ count."""
+    ob = _make_orderbook(no_bids=[(8, 3), (2, 10)])  # 8¢ bid ok (YES=92¢), 2¢ excluded
+    cents, contracts = _available_guaranteed_depth(ob, "YES", max_price_cents=95)
+    assert contracts == 3
+    assert cents == (100 - 8) * 3  # 92¢ × 3 = 276
+
+
+def test_available_depth_empty_orderbook_returns_zero():
+    ob = _make_orderbook()
+    cents, contracts = _available_guaranteed_depth(ob, "NO", max_price_cents=95)
+    assert cents == 0 and contracts == 0
+
+
+# ---------------------------------------------------------------------------
+# Guaranteed trade path in _evaluate_market
+# ---------------------------------------------------------------------------
+
+def _bot_with_mocks(tmp_path):
+    """Return a TradingBot wired up with mocks for fast testing."""
+    mock_client = MagicMock(spec=KalshiClient)
+    mock_client.get_balance.return_value = 50_000
+
+    trade_logger = TradeLogger(db_path=tmp_path / "test.db")
+    trader = PaperTrader(
+        logger_instance=trade_logger,
+        starting_balance_cents=50_000,
+    )
+    return TradingBot(
+        mode="paper",
+        kalshi_client=mock_client,
+        trader=trader,
+        trade_logger=trade_logger,
+    ), mock_client
+
+
+def test_evaluate_market_returns_guaranteed_candidate_when_metar_above_bracket(tmp_path):
+    """
+    When METAR temp >= bracket_high, _evaluate_market should return a
+    GUARANTEED_NO TradeCandidate without touching the ensemble API.
+    """
+    bot, mock_client = _bot_with_mocks(tmp_path)
+
+    # Bracket [72, 73), METAR at 74°F → temp >= 73 → GUARANTEED_NO
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=30, no_ask=70)
+    obs = MetarObservation(
+        station_id="KORD", temp_c=23.3, temp_f=74.0,
+        obs_time=datetime(2026, 7, 15, 18, 0, tzinfo=timezone.utc),
+        raw_metar="",
+    )
+    metars = {"KORD": obs}
+
+    # Orderbook with YES bids at 8¢ → NO available at 92¢ ≤ 95¢
+    mock_client.get_orderbook.return_value = _make_orderbook(yes_bids=[(8, 50)])
+
+    with patch("src.main.fetch_ensemble") as mock_ensemble:
+        candidate = bot._evaluate_market(market, metars)
+
+    # Ensemble should NOT have been called — guarantee short-circuits it
+    mock_ensemble.assert_not_called()
+    assert candidate is not None
+    assert candidate.is_guaranteed is True
+    assert candidate.trade_signal.signal.value == "GUARANTEED_NO"
+    assert candidate.current_temp_f == 74.0
+
+
+def test_evaluate_market_normal_path_when_no_metar_guarantee(tmp_path):
+    """
+    When METAR temp is inside the bracket, no guarantee fires and the
+    normal ensemble path runs.
+    """
+    bot, mock_client = _bot_with_mocks(tmp_path)
+
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=35, no_ask=65)
+    obs = MetarObservation(
+        station_id="KORD", temp_c=22.0, temp_f=72.5,   # inside [72, 73)
+        obs_time=datetime(2026, 7, 15, 14, 0, tzinfo=timezone.utc),
+        raw_metar="",
+    )
+    metars = {"KORD": obs}
+
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.send_error_alert"):
+        candidate = bot._evaluate_market(market, metars)
+
+    # Normal path — result may be a candidate or HOLD, but NOT guaranteed
+    if candidate is not None:
+        assert candidate.is_guaranteed is False
+
+
+def test_guaranteed_candidate_skipped_when_no_orderbook_depth(tmp_path):
+    """If orderbook has no contracts at reasonable price, guarantee is skipped."""
+    bot, mock_client = _bot_with_mocks(tmp_path)
+
+    market = _market(ticker="KXHIGHCHI-26JUL15-B72.5", yes_ask=5, no_ask=95)
+    obs = MetarObservation(
+        station_id="KORD", temp_c=23.3, temp_f=74.0,
+        obs_time=datetime(2026, 7, 15, 18, 0, tzinfo=timezone.utc),
+        raw_metar="",
+    )
+    metars = {"KORD": obs}
+
+    # Orderbook: YES bids all at 2¢ → NO ask = 98¢ > 95¢ → none available
+    mock_client.get_orderbook.return_value = _make_orderbook(yes_bids=[(2, 100)])
+
+    candidate = bot._evaluate_market(market, metars)
+    assert candidate is None

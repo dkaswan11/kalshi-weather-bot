@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from typing import Optional
 
 from src.config import settings
@@ -280,6 +281,106 @@ def send_daily_summary(
         logger.debug("send_daily_summary: sent for %s", date)
     except Exception as exc:
         logger.warning("send_daily_summary: failed to send — %s", exc)
+
+
+def format_guaranteed_alert(
+    mode: str,
+    ticker: str,
+    city: str,
+    side: str,
+    signal_type: str,
+    fill_price_cents: int,
+    quantity: int,
+    total_cost_cents: int,
+    current_temp_f: float,
+    bracket_low: float,
+    bracket_high: float,
+    available_contracts: int,
+    balance_after_cents: Optional[int] = None,
+    order_id: Optional[str] = None,
+) -> str:
+    """
+    Build the HTML string for a guaranteed-outcome trade notification.
+
+    Called when a METAR observation physically locks one side of a bracket
+    market (e.g., temperature already above bracket_high → NO is certain).
+
+    Args:
+        signal_type:          "GUARANTEED_YES" or "GUARANTEED_NO"
+        current_temp_f:       Observed METAR temperature that triggered the lock
+        bracket_low/high:     The bracket bounds (°F)
+        available_contracts:  Orderbook depth at or below GUARANTEED_MAX_PRICE_CENTS
+        (other args): same as format_trade_alert
+    """
+    mode_upper = mode.upper()
+    total_dollars = total_cost_cents / 100
+    bracket_str = (
+        f"[{bracket_low:.0f}, {bracket_high:.0f})"
+        if math.isfinite(bracket_high)
+        else f"[{bracket_low:.0f}, ∞)"
+    )
+
+    lines = [
+        f"🔒 <b>{mode_upper} GUARANTEED — BUY {side}</b>",
+        f"Signal: <b>{signal_type}</b>",
+        f"Market: <code>{ticker}</code> ({city})",
+        f"Temp: <b>{current_temp_f:.1f}°F</b> | Bracket: {bracket_str}",
+        f"Fill:  <b>{fill_price_cents}¢ × {quantity}</b> = ${total_dollars:.2f}",
+        f"Depth: {available_contracts} contracts available",
+    ]
+
+    if balance_after_cents is not None:
+        lines.append(f"Balance: ${balance_after_cents / 100:.2f}")
+
+    if order_id:
+        lines.append(f"Order ID: <code>{order_id}</code>")
+
+    return "\n".join(lines)
+
+
+def send_guaranteed_alert(
+    mode: str,
+    ticker: str,
+    city: str,
+    side: str,
+    signal_type: str,
+    fill_price_cents: int,
+    quantity: int,
+    total_cost_cents: int,
+    current_temp_f: float,
+    bracket_low: float,
+    bracket_high: float,
+    available_contracts: int,
+    balance_after_cents: Optional[int] = None,
+    order_id: Optional[str] = None,
+) -> None:
+    """
+    Send a guaranteed-outcome trade notification to Telegram.
+
+    Fails silently if Telegram is not configured or the send fails.
+    Args: see format_guaranteed_alert() for parameter descriptions.
+    """
+    if not _enabled():
+        logger.debug("send_guaranteed_alert: Telegram not configured, skipping.")
+        return
+
+    text = format_guaranteed_alert(
+        mode=mode, ticker=ticker, city=city, side=side,
+        signal_type=signal_type,
+        fill_price_cents=fill_price_cents, quantity=quantity,
+        total_cost_cents=total_cost_cents,
+        current_temp_f=current_temp_f,
+        bracket_low=bracket_low, bracket_high=bracket_high,
+        available_contracts=available_contracts,
+        balance_after_cents=balance_after_cents,
+        order_id=order_id,
+    )
+
+    try:
+        _fire(text)
+        logger.debug("send_guaranteed_alert: sent for %s", ticker)
+    except Exception as exc:
+        logger.warning("send_guaranteed_alert: failed to send — %s", exc)
 
 
 def send_error_alert(error_message: str) -> None:

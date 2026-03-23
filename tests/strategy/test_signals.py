@@ -2,11 +2,13 @@
 Tests for signals.py — EV calculation and trade signal generation.
 """
 
+import math
 import pytest
 from src.strategy.signals import (
     calculate_ev,
     calculate_ev_no,
     generate_signal,
+    check_metar_guarantee,
     Signal,
     TradeSignal,
     EVResult,
@@ -267,3 +269,37 @@ def test_max_edge_cap_constant_is_reasonable():
     """MAX_EDGE_CAP should be 5.0 (500%) — sanity check the constant value."""
     assert MAX_EDGE_CAP == pytest.approx(5.0)
     assert MIN_YES_ASK_CENTS == 15
+
+
+# ---------------------------------------------------------------------------
+# check_metar_guarantee
+# ---------------------------------------------------------------------------
+
+def test_guarantee_no_when_temp_at_bracket_high():
+    """temp == bracket_high → daily high is at least bracket_high → NO is certain."""
+    assert check_metar_guarantee(74.0, 73.0, 74.0) == Signal.GUARANTEED_NO
+
+
+def test_guarantee_no_when_temp_above_bracket_high():
+    """temp well above bracket_high → same logic, NO still guaranteed."""
+    assert check_metar_guarantee(80.0, 73.0, 74.0) == Signal.GUARANTEED_NO
+
+
+def test_guarantee_none_when_temp_inside_finite_bracket():
+    """Temp inside [low, high) with finite upper bound — outcome is uncertain."""
+    assert check_metar_guarantee(73.5, 73.0, 74.0) is None
+
+
+def test_guarantee_none_when_temp_below_bracket():
+    """Temp below the bracket — no guarantee either direction."""
+    assert check_metar_guarantee(65.0, 73.0, 74.0) is None
+
+
+def test_guarantee_yes_when_temp_in_open_upper_bracket():
+    """Temp >= bracket_low with bracket_high=inf → YES is certain."""
+    assert check_metar_guarantee(80.0, 75.0, math.inf) == Signal.GUARANTEED_YES
+
+
+def test_guarantee_none_when_temp_below_open_upper_bracket():
+    """Temp below bracket_low even with open upper → not yet guaranteed."""
+    assert check_metar_guarantee(74.9, 75.0, math.inf) is None
