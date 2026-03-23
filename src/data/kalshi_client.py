@@ -18,6 +18,8 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 
+from urllib.parse import urlencode
+
 import requests
 import kalshi_python
 from kalshi_python import ApiException
@@ -140,6 +142,59 @@ class KalshiClient:
         self._portfolio = kalshi_python.PortfolioApi(self._client)
 
     # ------------------------------------------------------------------
+    # Raw HTTP helpers (SDK is out of date — Kalshi now returns prices
+    # as "_dollars" string fields and orderbook under "orderbook_fp")
+    # ------------------------------------------------------------------
+
+    def _auth_headers(self, method: str, url: str) -> dict:
+        """Build RSA-PSS auth headers for a raw requests call."""
+        return self._client.kalshi_auth.create_auth_headers(method, url)
+
+    def _raw_get(self, path: str, params: Optional[dict] = None) -> dict:
+        """
+        Make an authenticated GET request and return the parsed JSON body.
+
+        Retries on 429 and 5xx with the same backoff sequence as _retry().
+        Raises on 4xx client errors immediately (won't fix with retries).
+        """
+        # Build the full URL including query string before signing — the auth
+        # header signs the request path so we need the complete URL.
+        qs = urlencode({k: v for k, v in (params or {}).items() if v is not None})
+        url = f"{_KALSHI_HOST}{path}{'?' + qs if qs else ''}"
+
+        last_exc: Optional[Exception] = None
+        for attempt, wait in enumerate(settings.BACKOFF_SEQUENCE):
+            try:
+                headers = self._auth_headers("GET", url)
+                resp = requests.get(url, headers=headers, timeout=15)
+                if resp.status_code in _RETRYABLE_STATUS:
+                    raise requests.HTTPError(
+                        f"HTTP {resp.status_code}", response=resp
+                    )
+                resp.raise_for_status()
+                return resp.json()
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code not in _RETRYABLE_STATUS:
+                    raise
+                last_exc = exc
+                logger.warning(
+                    "_raw_get %s: transient error (attempt %d/%d) — %s. Retrying in %.0fs.",
+                    path, attempt + 1, len(settings.BACKOFF_SEQUENCE), exc, wait,
+                )
+                time.sleep(wait)
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "_raw_get %s: network error (attempt %d/%d) — %s. Retrying in %.0fs.",
+                    path, attempt + 1, len(settings.BACKOFF_SEQUENCE), exc, wait,
+                )
+                time.sleep(wait)
+
+        raise RuntimeError(
+            f"_raw_get {path} failed after {len(settings.BACKOFF_SEQUENCE)} attempts."
+        ) from last_exc
+
+    # ------------------------------------------------------------------
     # Public methods
     # ------------------------------------------------------------------
 
@@ -152,6 +207,11 @@ class KalshiClient:
         """
         Fetch markets, optionally filtered by series_ticker and status.
 
+        Uses raw HTTP because the kalshi_python SDK is outdated — the Kalshi
+        API now returns prices as string dollar values (e.g. yes_ask_dollars:
+        "0.8500") while the SDK still expects integer cent fields (yes_ask: 85)
+        that are no longer present in API responses.
+
         status: Kalshi API values are 'open', 'closed', 'settled', 'unopened'.
                 Use 'open' to get markets currently tradeable. Defaults to 'open'.
         series_ticker: e.g. "KXHIGH" narrows results to weather high-temp markets.
@@ -160,41 +220,46 @@ class KalshiClient:
         Pagination: Kalshi returns a cursor for next-page fetching. We follow
         all pages so callers always get the full result set.
         """
+        def _cents(market_dict: dict, key: str) -> Optional[int]:
+            """Convert a '_dollars' string like '0.8500' → 85 cents."""
+            val = market_dict.get(key)
+            if val is None:
+                return None
+            return round(float(val) * 100)
+
         markets: list[MarketInfo] = []
         cursor: Optional[str] = None
 
         while True:
-            response = _retry(
-                self._markets.get_markets,
-                series_ticker=series_ticker,
-                status=status,
-                limit=limit,
-                cursor=cursor,
-            )
-            page = response.markets or []
+            params: dict = {"status": status, "limit": limit}
+            if series_ticker:
+                params["series_ticker"] = series_ticker
+            if cursor:
+                params["cursor"] = cursor
+
+            data = self._raw_get("/markets", params)
+            page = data.get("markets") or []
+
             for m in page:
-                # open_interest: try common SDK attribute names; falls back to None
-                # if the field is absent (depends on Kalshi SDK version).
-                oi = (
-                    getattr(m, "open_interest", None)
-                    or getattr(m, "volume", None)
-                )
+                oi_raw = m.get("open_interest_fp")
+                oi = int(float(oi_raw)) if oi_raw else None
+
                 markets.append(MarketInfo(
-                    ticker=m.ticker or "",
-                    event_ticker=m.event_ticker or "",
-                    series_ticker=m.series_ticker or "",
-                    title=m.title or "",
-                    subtitle=m.subtitle or "",
-                    status=m.status or "",
-                    yes_bid=m.yes_bid,
-                    yes_ask=m.yes_ask,
-                    no_bid=m.no_bid,
-                    no_ask=m.no_ask,
-                    close_time=str(m.close_time) if m.close_time else None,
-                    open_interest=int(oi) if oi is not None else None,
+                    ticker=m.get("ticker") or "",
+                    event_ticker=m.get("event_ticker") or "",
+                    series_ticker=m.get("series_ticker") or "",
+                    title=m.get("title") or "",
+                    subtitle=m.get("subtitle") or "",
+                    status=m.get("status") or "",
+                    yes_bid=_cents(m, "yes_bid_dollars"),
+                    yes_ask=_cents(m, "yes_ask_dollars"),
+                    no_bid=_cents(m, "no_bid_dollars"),
+                    no_ask=_cents(m, "no_ask_dollars"),
+                    close_time=m.get("close_time"),
+                    open_interest=oi,
                 ))
-            cursor = response.cursor
-            # If there's no cursor or the page was empty, we've reached the end.
+
+            cursor = data.get("cursor")
             if not cursor or not page:
                 break
 
@@ -206,25 +271,26 @@ class KalshiClient:
         """
         Fetch the current order book for a market.
 
+        Uses raw HTTP because the SDK returns orderbook=None — the Kalshi API
+        now returns the book under "orderbook_fp" with price levels as string
+        dollar arrays [["0.9500", "1750.00"], ...] rather than the old SDK
+        object structure (orderbook.var_true / orderbook.var_false).
+
         depth: number of price levels to return (default 10).
-
-        The Kalshi orderbook has two sides keyed "true" (YES) and "false" (NO).
-        Each level is [price_cents, quantity].
         """
-        response = _retry(self._markets.get_market_orderbook, ticker, depth=depth)
-        book = response.orderbook
+        data = self._raw_get(f"/markets/{ticker}/orderbook", {"depth": depth})
+        ob = data.get("orderbook_fp") or {}
 
-        yes_levels: list[tuple[int, int]] = []
-        no_levels: list[tuple[int, int]] = []
+        def parse_levels(levels) -> list[tuple[int, int]]:
+            result = []
+            for item in (levels or []):
+                price = round(float(item[0]) * 100)   # "0.9500" → 95
+                qty   = int(float(item[1]))            # "1750.00" → 1750
+                result.append((price, qty))
+            return result
 
-        if book:
-            if book.var_true:
-                # var_true is the SDK's reserved-word workaround for "true"
-                yes_levels = [(int(lvl.price), int(lvl.count))
-                              for lvl in book.var_true if lvl.price is not None]
-            if book.var_false:
-                no_levels = [(int(lvl.price), int(lvl.count))
-                             for lvl in book.var_false if lvl.price is not None]
+        yes_levels = parse_levels(ob.get("yes_dollars"))
+        no_levels  = parse_levels(ob.get("no_dollars"))
 
         logger.debug("get_orderbook(%s): %d YES levels, %d NO levels",
                      ticker, len(yes_levels), len(no_levels))

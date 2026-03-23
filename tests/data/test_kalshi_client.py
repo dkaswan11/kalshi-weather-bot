@@ -42,8 +42,17 @@ def mock_sdk_client():
         yield client, mock_markets, mock_portfolio
 
 
-def _make_market(**kwargs) -> MagicMock:
-    """Build a minimal mock Market object."""
+def _raw_markets_response(markets: list[dict], cursor: str | None = None) -> MagicMock:
+    """Build a mock requests.Response for the /markets endpoint."""
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.raise_for_status = MagicMock()
+    resp.json.return_value = {"markets": markets, "cursor": cursor}
+    return resp
+
+
+def _market_dict(**kwargs) -> dict:
+    """Build a minimal raw market JSON dict (new _dollars field format)."""
     defaults = dict(
         ticker="KXTEMP-CHI-2024-73T",
         event_ticker="KXTEMP-CHI-2024",
@@ -51,17 +60,15 @@ def _make_market(**kwargs) -> MagicMock:
         title="Chicago High Temp",
         subtitle="Will the high be 73°F?",
         status="active",
-        yes_bid=45,
-        yes_ask=55,
-        no_bid=45,
-        no_ask=55,
+        yes_bid_dollars="0.4500",
+        yes_ask_dollars="0.5500",
+        no_bid_dollars="0.4500",
+        no_ask_dollars="0.5500",
         close_time=None,
+        open_interest_fp="1000.00",
     )
     defaults.update(kwargs)
-    m = MagicMock()
-    for k, v in defaults.items():
-        setattr(m, k, v)
-    return m
+    return defaults
 
 
 # ---------------------------------------------------------------------------
@@ -69,45 +76,47 @@ def _make_market(**kwargs) -> MagicMock:
 # ---------------------------------------------------------------------------
 
 def test_get_markets_returns_market_info(mock_sdk_client):
-    """get_markets() converts SDK Market objects to MarketInfo dataclasses."""
-    client, mock_markets, _ = mock_sdk_client
+    """get_markets() parses the new _dollars price fields into int cents."""
+    client, _, _ = mock_sdk_client
 
-    market = _make_market()
-    mock_markets.get_markets.return_value = MagicMock(
-        markets=[market], cursor=None
-    )
-
-    result = client.get_markets(series_ticker="KXTEMP")
+    with patch("src.data.kalshi_client.requests.get",
+               return_value=_raw_markets_response([_market_dict()])):
+        result = client.get_markets(series_ticker="KXTEMP")
 
     assert len(result) == 1
-    assert isinstance(result[0], MarketInfo)
-    assert result[0].ticker == "KXTEMP-CHI-2024-73T"
-    assert result[0].yes_bid == 45
-    assert result[0].status == "active"
+    m = result[0]
+    assert isinstance(m, MarketInfo)
+    assert m.ticker == "KXTEMP-CHI-2024-73T"
+    assert m.yes_bid == 45   # "0.4500" → 45¢
+    assert m.yes_ask == 55   # "0.5500" → 55¢
+    assert m.no_bid  == 45
+    assert m.no_ask  == 55
+    assert m.open_interest == 1000
+    assert m.status == "active"
 
 
 def test_get_markets_follows_pagination(mock_sdk_client):
     """get_markets() keeps fetching pages until cursor is None."""
-    client, mock_markets, _ = mock_sdk_client
+    client, _, _ = mock_sdk_client
 
-    page1 = MagicMock(markets=[_make_market(ticker="MKT-1")], cursor="cursor-abc")
-    page2 = MagicMock(markets=[_make_market(ticker="MKT-2")], cursor=None)
-    mock_markets.get_markets.side_effect = [page1, page2]
+    page1 = _raw_markets_response([_market_dict(ticker="MKT-1")], cursor="cursor-abc")
+    page2 = _raw_markets_response([_market_dict(ticker="MKT-2")], cursor=None)
 
-    result = client.get_markets()
+    with patch("src.data.kalshi_client.requests.get", side_effect=[page1, page2]):
+        result = client.get_markets()
 
     assert len(result) == 2
     assert result[0].ticker == "MKT-1"
     assert result[1].ticker == "MKT-2"
-    assert mock_markets.get_markets.call_count == 2
 
 
 def test_get_markets_empty_response(mock_sdk_client):
     """get_markets() returns an empty list when no markets exist."""
-    client, mock_markets, _ = mock_sdk_client
+    client, _, _ = mock_sdk_client
 
-    mock_markets.get_markets.return_value = MagicMock(markets=[], cursor=None)
-    result = client.get_markets()
+    with patch("src.data.kalshi_client.requests.get",
+               return_value=_raw_markets_response([])):
+        result = client.get_markets()
     assert result == []
 
 
@@ -115,39 +124,46 @@ def test_get_markets_empty_response(mock_sdk_client):
 # get_orderbook
 # ---------------------------------------------------------------------------
 
+def _raw_orderbook_response(yes_dollars=None, no_dollars=None) -> MagicMock:
+    """Build a mock requests.Response for the /orderbook endpoint."""
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.raise_for_status = MagicMock()
+    resp.json.return_value = {
+        "orderbook_fp": {
+            "yes_dollars": yes_dollars or [],
+            "no_dollars":  no_dollars  or [],
+        }
+    }
+    return resp
+
+
 def test_get_orderbook_parses_yes_and_no_levels(mock_sdk_client):
-    """get_orderbook() extracts YES and NO price levels from the SDK response."""
-    client, mock_markets, _ = mock_sdk_client
+    """get_orderbook() converts string-dollar price levels to int-cent tuples."""
+    client, _, _ = mock_sdk_client
 
-    yes_level = MagicMock(price=55, count=100)
-    no_level = MagicMock(price=45, count=200)
-
-    inner_book = MagicMock()
-    inner_book.var_true = [yes_level]
-    inner_book.var_false = [no_level]
-
-    mock_markets.get_market_orderbook.return_value = MagicMock(orderbook=inner_book)
-
-    result = client.get_orderbook("KXTEMP-CHI-2024-73T", depth=5)
+    with patch("src.data.kalshi_client.requests.get",
+               return_value=_raw_orderbook_response(
+                   yes_dollars=[["0.5500", "100.00"]],
+                   no_dollars= [["0.4500", "200.00"]],
+               )):
+        result = client.get_orderbook("KXTEMP-CHI-2024-73T", depth=5)
 
     assert isinstance(result, Orderbook)
     assert result.ticker == "KXTEMP-CHI-2024-73T"
     assert result.yes_levels == [(55, 100)]
-    assert result.no_levels == [(45, 200)]
+    assert result.no_levels  == [(45, 200)]
 
 
 def test_get_orderbook_empty_book(mock_sdk_client):
-    """get_orderbook() returns empty level lists when the book is empty."""
-    client, mock_markets, _ = mock_sdk_client
+    """get_orderbook() returns empty level lists when the book has no depth."""
+    client, _, _ = mock_sdk_client
 
-    inner_book = MagicMock()
-    inner_book.var_true = []
-    inner_book.var_false = []
-    mock_markets.get_market_orderbook.return_value = MagicMock(orderbook=inner_book)
-
-    result = client.get_orderbook("KXTEMP-CHI-2024-73T")
+    with patch("src.data.kalshi_client.requests.get",
+               return_value=_raw_orderbook_response()):
+        result = client.get_orderbook("KXTEMP-CHI-2024-73T")
     assert result.yes_levels == []
-    assert result.no_levels == []
+    assert result.no_levels  == []
 
 
 # ---------------------------------------------------------------------------
