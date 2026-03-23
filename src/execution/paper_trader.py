@@ -405,7 +405,8 @@ def _validate_signal_and_sizing(signal: TradeSignal, sizing: SizingResult) -> No
     if signal.signal == Signal.HOLD:
         raise ValueError(
             f"Cannot execute a HOLD signal for {signal.ticker}. "
-            "Only BUY_YES or BUY_NO signals should be passed to the executor."
+            "Only BUY_YES, BUY_NO, GUARANTEED_YES, or GUARANTEED_NO signals "
+            "should be passed to the executor."
         )
     if signal.ev is None:
         raise ValueError(f"TradeSignal for {signal.ticker} has no EVResult (ev is None).")

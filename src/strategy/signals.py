@@ -29,6 +29,7 @@ Signal logic:
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
@@ -60,9 +61,11 @@ MAX_EDGE_CAP: float = 5.0
 # ---------------------------------------------------------------------------
 
 class Signal(Enum):
-    BUY_YES = "BUY_YES"   # Our model says YES is underpriced
-    BUY_NO  = "BUY_NO"    # Our model says NO is underpriced
-    HOLD    = "HOLD"      # No edge above threshold
+    BUY_YES       = "BUY_YES"        # Our model says YES is underpriced
+    BUY_NO        = "BUY_NO"         # Our model says NO is underpriced
+    HOLD          = "HOLD"           # No edge above threshold
+    GUARANTEED_YES = "GUARANTEED_YES" # Physical observation locks YES (open-upper bracket)
+    GUARANTEED_NO  = "GUARANTEED_NO"  # Physical observation locks NO (temp ≥ bracket_high)
 
 
 @dataclass
@@ -281,3 +284,36 @@ def generate_signal(
         market_yes_ask=yes_ask_cents,
         market_no_ask=no_ask_cents,
     )
+
+
+# ---------------------------------------------------------------------------
+# Guaranteed signal detection
+# ---------------------------------------------------------------------------
+
+def check_metar_guarantee(
+    temp_f: float,
+    bracket_low: float,
+    bracket_high: float,
+) -> Optional[Signal]:
+    """
+    Check whether a real-time METAR observation makes one side of a bracket
+    market physically certain — no model needed.
+
+    GUARANTEED_NO:
+      current_temp_f >= bracket_high means the observed temperature already
+      proves the daily high is AT LEAST bracket_high, so it cannot fall in
+      [bracket_low, bracket_high).  The NO contract is a 100% lock.
+
+    GUARANTEED_YES:
+      current_temp_f >= bracket_low AND bracket has no upper bound (inf).
+      The daily high is confirmed at or above bracket_low, so YES is certain.
+      Note: current Kalshi B-prefix brackets always have finite upper bounds,
+      so this fires only for open-upper brackets if they are ever introduced.
+
+    Returns Signal.GUARANTEED_NO, Signal.GUARANTEED_YES, or None.
+    """
+    if temp_f >= bracket_high:
+        return Signal.GUARANTEED_NO
+    if temp_f >= bracket_low and not math.isfinite(bracket_high):
+        return Signal.GUARANTEED_YES
+    return None

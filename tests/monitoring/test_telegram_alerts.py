@@ -16,9 +16,11 @@ from src.monitoring.telegram_alerts import (
     format_trade_alert,
     format_daily_summary,
     format_error_alert,
+    format_guaranteed_alert,
     send_trade_alert,
     send_daily_summary,
     send_error_alert,
+    send_guaranteed_alert,
 )
 
 
@@ -382,3 +384,59 @@ def test_send_error_alert_fails_silently_on_fire_exception():
     with patch("src.monitoring.telegram_alerts._enabled", return_value=True), \
          patch("src.monitoring.telegram_alerts._fire", side_effect=OSError("send failed")):
         send_error_alert("something broke")
+
+
+# ---------------------------------------------------------------------------
+# format_guaranteed_alert
+# ---------------------------------------------------------------------------
+
+def _guaranteed_kwargs(**overrides):
+    base = dict(
+        mode="paper", ticker="KXHIGHCHI-26JUL15-B72.5", city="chicago",
+        side="NO", signal_type="GUARANTEED_NO",
+        fill_price_cents=88, quantity=10, total_cost_cents=880,
+        current_temp_f=73.2, bracket_low=72.0, bracket_high=73.0,
+        available_contracts=25,
+    )
+    base.update(overrides)
+    return base
+
+
+def test_guaranteed_alert_contains_lock_emoji():
+    msg = format_guaranteed_alert(**_guaranteed_kwargs())
+    assert "🔒" in msg
+
+
+def test_guaranteed_alert_shows_signal_type():
+    msg = format_guaranteed_alert(**_guaranteed_kwargs())
+    assert "GUARANTEED_NO" in msg
+
+
+def test_guaranteed_alert_shows_temperature():
+    msg = format_guaranteed_alert(**_guaranteed_kwargs(current_temp_f=73.2))
+    assert "73.2" in msg
+
+
+def test_guaranteed_alert_shows_bracket():
+    msg = format_guaranteed_alert(**_guaranteed_kwargs(bracket_low=72.0, bracket_high=73.0))
+    assert "72" in msg
+    assert "73" in msg
+
+
+def test_guaranteed_alert_shows_depth():
+    msg = format_guaranteed_alert(**_guaranteed_kwargs(available_contracts=25))
+    assert "25" in msg
+
+
+def test_send_guaranteed_alert_calls_fire_when_enabled():
+    with patch("src.monitoring.telegram_alerts._enabled", return_value=True), \
+         patch("src.monitoring.telegram_alerts._fire") as mock_fire:
+        send_guaranteed_alert(**_guaranteed_kwargs())
+        mock_fire.assert_called_once()
+
+
+def test_send_guaranteed_alert_does_not_call_fire_when_disabled():
+    with patch("src.monitoring.telegram_alerts._enabled", return_value=False), \
+         patch("src.monitoring.telegram_alerts._fire") as mock_fire:
+        send_guaranteed_alert(**_guaranteed_kwargs())
+        mock_fire.assert_not_called()

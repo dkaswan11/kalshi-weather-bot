@@ -167,6 +167,38 @@ PRE_CLOSE_START_HOUR: int   = _get_int("PRE_CLOSE_START_HOUR", 18) # 6 PM ET
 CYCLE_INTERVAL_SECONDS: int = _get_int("CYCLE_INTERVAL_SECONDS", 0)  # 0 = use adaptive
 
 # ---------------------------------------------------------------------------
+# Guaranteed trade parameters
+#
+# When a METAR observation makes a market outcome physically certain (e.g.,
+# current temperature already exceeds a bracket's upper bound), we skip
+# Kelly sizing and use an aggressive fixed fraction of bankroll instead.
+# ---------------------------------------------------------------------------
+
+# Fraction of current bankroll to deploy on a guaranteed trade.
+# 50% because this is not a probabilistic bet — the outcome is confirmed.
+# Still capped by MAX_TOTAL_EXPOSURE_CENTS to protect against edge cases.
+GUARANTEED_SIZING_FRACTION: float = _get_float("GUARANTEED_SIZING_FRACTION", 0.50)
+
+# Maximum price (cents) we'll pay for a guaranteed contract.
+# At 95¢ we lock in a ~5¢ gross profit (minus 7% fee ≈ 4.6¢ net) per contract.
+# Above 95¢ the profit margin is too thin to justify the trade friction.
+GUARANTEED_MAX_PRICE_CENTS: int = _get_int("GUARANTEED_MAX_PRICE_CENTS", 95)
+
+# ---------------------------------------------------------------------------
+# Threshold-proximity cycle acceleration
+#
+# When any city's METAR reading is within THRESHOLD_PROXIMITY_F degrees of an
+# active bracket threshold AND the market hasn't yet repriced to near-certainty,
+# the bot switches to a faster scan interval to catch the guaranteed-trade
+# window before the market closes or reprices.
+# ---------------------------------------------------------------------------
+
+THRESHOLD_PROXIMITY_F: float = _get_float("THRESHOLD_PROXIMITY_F", 3.0)
+THRESHOLD_PROXIMITY_INTERVAL_SECONDS: int = _get_int(
+    "THRESHOLD_PROXIMITY_INTERVAL_SECONDS", 30
+)
+
+# ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
 
