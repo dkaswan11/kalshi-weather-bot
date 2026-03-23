@@ -534,11 +534,18 @@ class TradingBot:
         low_f     = parsed["bracket_low"]
         high_f    = parsed["bracket_high"]
 
-        # YES ask / NO ask — skip if either is missing (illiquid market).
+        # YES ask / NO ask — skip if either is missing or outside the valid
+        # 1–99¢ range. calculate_ev() raises ValueError on 0 or 100 (a market
+        # at 100¢ has already resolved directionally; 0¢ has no liquidity).
         yes_ask = market.yes_ask
         no_ask  = market.no_ask
-        if yes_ask is None or no_ask is None:
-            logger.debug("_evaluate_market: %s has no ask prices, skipping", market.ticker)
+        if (yes_ask is None or no_ask is None
+                or not (1 <= yes_ask <= 99) or not (1 <= no_ask <= 99)):
+            logger.debug(
+                "_evaluate_market: %s has missing or out-of-range ask prices "
+                "(yes_ask=%s no_ask=%s), skipping",
+                market.ticker, yes_ask, no_ask,
+            )
             return None
 
         # METAR — resolved before liquidity/ensemble so guarantee check can short-circuit.
@@ -752,6 +759,15 @@ class TradingBot:
         """
         side  = "NO"  if guarantee == Signal.GUARANTEED_NO  else "YES"
         price = no_ask if side == "NO" else yes_ask
+
+        # If the market has already repriced to near-certainty (price at 0 or
+        # ≥ 100), there's no meaningful trade to place.
+        if not (1 <= price <= 99):
+            logger.debug(
+                "%s: GUARANTEED_%s skipped — price=%d¢ is out of range",
+                market.ticker, side, price,
+            )
+            return None
 
         # Fetch orderbook to check how many contracts are available at
         # a reasonable price (≤ GUARANTEED_MAX_PRICE_CENTS).
@@ -1115,11 +1131,15 @@ class TradingBot:
         if side == "YES":
             if market.yes_ask is None or market.yes_bid is None:
                 return False
+            if not (1 <= market.yes_ask <= 99):
+                return False   # market resolved — nothing to exit into
             ev       = calculate_ev(p_model, market.yes_ask)
             sell_bid = market.yes_bid
         else:
             if market.no_ask is None or market.no_bid is None:
                 return False
+            if not (1 <= market.no_ask <= 99):
+                return False   # market resolved — nothing to exit into
             ev       = calculate_ev_no(p_model, market.no_ask)
             sell_bid = market.no_bid
 
