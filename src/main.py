@@ -304,12 +304,26 @@ def _best_per_city_date(candidates: list[TradeCandidate]) -> list[TradeCandidate
 
     Mirrors the same filter in BacktestEngine._simulate_test_period() so
     live and backtest behaviour are consistent.
+
+    Guaranteed candidates always beat non-guaranteed ones regardless of edge,
+    because a physically-certain outcome (METAR already above bracket) should
+    never be discarded in favour of a higher-edge probabilistic bet on the
+    same temperature observation.
     """
     best: dict[tuple[str, str], TradeCandidate] = {}
     for c in candidates:
         key = (c.city, c.target_dt)
-        if key not in best or c.edge > best[key].edge:
+        if key not in best:
             best[key] = c
+        else:
+            current = best[key]
+            # Guaranteed always wins over probabilistic — certainty trumps edge ratio.
+            if c.is_guaranteed and not current.is_guaranteed:
+                best[key] = c
+            elif not c.is_guaranteed and current.is_guaranteed:
+                pass  # keep the guaranteed candidate
+            elif c.edge > current.edge:
+                best[key] = c
 
     kept    = list(best.values())
     dropped = len(candidates) - len(kept)
@@ -757,10 +771,16 @@ class TradingBot:
             )
 
         if available_cents <= 0:
+            import math as _math
+            bracket_desc = (
+                f"≥ bracket_high={high_f:.0f}"
+                if _math.isfinite(high_f)
+                else f"≥ bracket_low={low_f:.0f} (open-upper)"
+            )
             logger.info(
-                "%s: GUARANTEED_%s fired (temp=%.1f°F ≥ bracket_high=%.0f) "
+                "%s: GUARANTEED_%s fired (temp=%.1f°F %s) "
                 "but no contracts available at ≤%d¢ — skipping",
-                market.ticker, side, obs.temp_f, high_f,
+                market.ticker, side, obs.temp_f, bracket_desc,
                 settings.GUARANTEED_MAX_PRICE_CENTS,
             )
             return None

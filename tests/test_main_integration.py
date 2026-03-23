@@ -1813,3 +1813,59 @@ def test_guaranteed_candidate_skipped_when_no_orderbook_depth(tmp_path):
 
     candidate = bot._evaluate_market(market, metars)
     assert candidate is None
+
+
+# ---------------------------------------------------------------------------
+# _best_per_city_date — guaranteed beats probabilistic for same city+date
+# ---------------------------------------------------------------------------
+
+def test_best_per_city_date_guaranteed_beats_higher_edge_normal():
+    """
+    A guaranteed candidate should survive the correlation filter even when a
+    non-guaranteed candidate has a higher computed edge ratio for the same
+    (city, settlement_date).
+
+    Scenario: two Chicago brackets on the same date:
+      - B72.5 → GUARANTEED_NO (10% edge at 90¢)
+      - B75.5 → normal BUY_NO (25% edge)
+
+    Without the fix, B75.5 would win. With the fix, B72.5 wins.
+    """
+    from src.main import _best_per_city_date, TradeCandidate
+    from src.strategy.signals import Signal, TradeSignal, EVResult
+    from src.strategy.position_sizer import SizingResult
+
+    def _fake_candidate(ticker, edge, is_guaranteed):
+        ev = EVResult(
+            side="NO", p_model=1.0 if is_guaranteed else 0.7,
+            p_market=0.9, cost_cents=90, gross_win_cents=10,
+            net_win_cents=9.3, ev_cents=9.3, edge=edge, fee_cents=0.7,
+        )
+        ts = TradeSignal(
+            ticker=ticker, city="chicago",
+            signal=Signal.GUARANTEED_NO if is_guaranteed else Signal.BUY_NO,
+            ev=ev, p_model=ev.p_model, market_yes_ask=10, market_no_ask=90,
+        )
+        sz = SizingResult(bet_cents=500, kelly_fraction=1.0,
+                          kelly_bet_cents=500, live_bankroll=50000,
+                          cap_reason="guaranteed" if is_guaranteed else None)
+        return TradeCandidate(
+            market=MagicMock(ticker=ticker),
+            city="chicago", target_dt="2026-07-15",
+            trade_signal=ts, sizing=sz,
+            p_model=ev.p_model, edge=edge,
+            is_guaranteed=is_guaranteed,
+        )
+
+    guaranteed = _fake_candidate("KXHIGHCHI-26JUL15-B72.5", edge=0.103, is_guaranteed=True)
+    probabilistic = _fake_candidate("KXHIGHCHI-26JUL15-B75.5", edge=0.25, is_guaranteed=False)
+
+    # Guaranteed submitted first
+    result = _best_per_city_date([guaranteed, probabilistic])
+    assert len(result) == 1
+    assert result[0].is_guaranteed is True
+
+    # Guaranteed submitted second (order shouldn't matter)
+    result = _best_per_city_date([probabilistic, guaranteed])
+    assert len(result) == 1
+    assert result[0].is_guaranteed is True
