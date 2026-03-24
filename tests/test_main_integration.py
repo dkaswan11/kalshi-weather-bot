@@ -685,8 +685,9 @@ def test_daily_summary_sends_real_win_loss_counts(tmp_path):
 
 def test_halt_mid_cycle_stops_remaining_markets(tmp_path):
     """
-    If _halt is set True by the first market's risk check, the second market
-    in the same cycle must NOT be processed.
+    When check_trade returns a halt decision, _check_pause() catches it at
+    cycle level before any market evaluation starts, so no ensemble calls are
+    made and bot._halt is True.
     """
     from src.strategy.risk_manager import RiskDecision
 
@@ -713,10 +714,145 @@ def test_halt_mid_cycle_stops_remaining_markets(tmp_path):
          patch("src.main.check_trade", return_value=halt_decision):
         bot._run_cycle()
 
-    # With halt mid-cycle, only the first market should have fetched ensemble.
-    # The second market loop iteration should break immediately.
-    assert ensemble_call_count[0] == 1
+    # _check_pause() catches the halt before the evaluation loop starts,
+    # so no ensemble fetches happen at all.
+    assert ensemble_call_count[0] == 0
     assert bot._halt is True
+
+
+# ---------------------------------------------------------------------------
+# Bug fix: duplicate-ticker guard (open position prevents re-entry)
+# ---------------------------------------------------------------------------
+
+def test_open_position_ticker_skipped_in_next_cycle(tmp_path):
+    """
+    If a ticker already has an open position in the trade log, it must NOT
+    produce a new candidate in subsequent cycles — even if the signal is strong.
+    """
+    bot, mock_client = _bot_with_mocks(tmp_path)
+
+    ticker = "KXHIGHCHI-26JUL15-B72.5"
+    market = _market(ticker=ticker, yes_ask=35, no_ask=65, yes_bid=33)
+
+    # Log an open (unsettled) position on this ticker first.
+    bot._logger.log_trade(
+        mode="paper", ticker=ticker, city="chicago",
+        side="YES", price_cents=35, quantity=5, total_cost_cents=175,
+        edge=0.20, p_model=0.75, reason="initial", status="simulated",
+    )
+
+    mock_client.get_markets.return_value = [market]
+    # Return None from get_market_result so _check_settlements doesn't
+    # try to bind a MagicMock into SQLite.
+    mock_client.get_market_result.return_value = None
+
+    send_trade_mock = MagicMock()
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}), \
+         patch("src.main.send_trade_alert", send_trade_mock), \
+         patch("src.main.send_error_alert"):
+        bot._run_cycle()
+
+    # No new trade should have been placed — the ticker was in open_tickers.
+    # (fetch_ensemble may be called by _check_exit_conditions, which is correct.)
+    send_trade_mock.assert_not_called()
+    assert len(bot._logger.get_open_trades(mode="paper")) == 1
+
+
+def test_different_ticker_same_city_still_evaluated(tmp_path):
+    """
+    An open position on one ticker must not block evaluation of a DIFFERENT
+    ticker for the same city (different bracket).
+    """
+    bot, mock_client = _bot_with_mocks(tmp_path)
+
+    open_ticker = "KXHIGHCHI-26JUL15-B72.5"
+    new_ticker  = "KXHIGHCHI-26JUL15-B74.5"
+
+    # Open position only on B72.5
+    bot._logger.log_trade(
+        mode="paper", ticker=open_ticker, city="chicago",
+        side="YES", price_cents=35, quantity=5, total_cost_cents=175,
+        edge=0.20, p_model=0.75, reason="initial", status="simulated",
+    )
+
+    market = _market(ticker=new_ticker, yes_ask=35, no_ask=65, yes_bid=33)
+    mock_client.get_markets.return_value = [market]
+    mock_client.get_market_result.return_value = None
+
+    ensemble_mock = MagicMock(return_value=_ensemble_all_in_bracket(low_f=74.0, high_f=75.0))
+    with patch("src.main.fetch_ensemble", ensemble_mock), \
+         patch("src.main.fetch_multiple_metars", return_value={}), \
+         patch("src.main.send_trade_alert"), \
+         patch("src.main.send_error_alert"):
+        bot._run_cycle()
+
+    # New ticker should have been evaluated (ensemble was fetched)
+    ensemble_mock.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Bug fix: consecutive-loss pause fires Telegram alert only once per day
+# ---------------------------------------------------------------------------
+
+def test_pause_alert_sent_once_per_day(tmp_path):
+    """
+    When trading is paused (consecutive losses), send_error_alert fires
+    exactly once per calendar day regardless of how many cycles run.
+    """
+    from src.strategy.risk_manager import RiskDecision
+
+    bot, mock_client = _bot_with_mocks(tmp_path)
+    mock_client.get_markets.return_value = [_market()]
+
+    pause_decision = RiskDecision(
+        approved=False,
+        reason="CONSECUTIVE LOSS PAUSE: 3 losses in a row.",
+        is_pause=True,
+    )
+
+    alert_calls = []
+    with patch("src.main.fetch_multiple_metars", return_value={}), \
+         patch("src.main.check_trade", return_value=pause_decision), \
+         patch("src.main.send_error_alert", side_effect=lambda msg: alert_calls.append(msg)):
+        # Run three cycles back-to-back
+        bot._run_cycle()
+        bot._run_cycle()
+        bot._run_cycle()
+
+    # Only one pause alert should have fired across all three cycles
+    pause_alerts = [m for m in alert_calls if "paused" in m.lower()]
+    assert len(pause_alerts) == 1
+
+
+def test_pause_alert_sent_again_next_day(tmp_path):
+    """
+    If _pause_alerted_date is set to yesterday, the alert fires again today.
+    """
+    from datetime import date, timedelta
+    from src.strategy.risk_manager import RiskDecision
+
+    bot, mock_client = _bot_with_mocks(tmp_path)
+    mock_client.get_markets.return_value = [_market()]
+
+    # Simulate: alert was already sent yesterday
+    bot._pause_alerted_date = date.today() - timedelta(days=1)
+
+    pause_decision = RiskDecision(
+        approved=False,
+        reason="CONSECUTIVE LOSS PAUSE: 3 losses in a row.",
+        is_pause=True,
+    )
+
+    alert_calls = []
+    with patch("src.main.fetch_multiple_metars", return_value={}), \
+         patch("src.main.check_trade", return_value=pause_decision), \
+         patch("src.main.send_error_alert", side_effect=lambda msg: alert_calls.append(msg)):
+        bot._run_cycle()
+
+    pause_alerts = [m for m in alert_calls if "paused" in m.lower()]
+    assert len(pause_alerts) == 1   # new day → alert fires again
+    assert bot._pause_alerted_date == date.today()
 
 
 # ---------------------------------------------------------------------------

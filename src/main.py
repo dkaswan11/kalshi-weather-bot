@@ -364,6 +364,9 @@ class TradingBot:
         self._halt = False          # set True by drawdown kill switch
         self._last_summary_date: Optional[date] = None
         self._near_threshold: bool = False  # set True when METAR is within 3°F of a bracket edge
+        # Track the calendar date when we last sent a pause alert so we only
+        # fire it once per day (not once per market per cycle).
+        self._pause_alerted_date: Optional[date] = None
 
         # Ensemble cache — keyed by (lat, lon), cleared at the start of each
         # cycle. The ensemble only changes every 6–12 hours (GFS/ECMWF model
@@ -456,6 +459,21 @@ class TradingBot:
         # so subsequent _process_market calls for the same cities are free.
         self._check_exit_conditions(markets, metars)
 
+        # Cycle-level pause guard — checks daily loss limit and consecutive loss
+        # pause conditions once per cycle, sends Telegram alert at most once per
+        # calendar day, and skips all new-entry evaluation if paused.
+        # Exits are still processed above — we always want to close losing positions.
+        if self._check_pause():
+            return
+
+        # Build the set of tickers we already hold open positions on.
+        # A market that already has an open position should never be re-entered —
+        # _best_per_city_date only deduplicates within a single cycle, not across
+        # consecutive cycles where the previous position is still open.
+        open_tickers: set[str] = {
+            t.ticker for t in self._logger.get_open_trades(mode=self.mode)
+        }
+
         # Phase 1 — evaluate every market, collect trade candidates.
         candidates: list[TradeCandidate] = []
         skipped = eval_errors = 0
@@ -465,6 +483,13 @@ class TradingBot:
                     "TradingBot: HALT triggered mid-cycle — skipping remaining markets."
                 )
                 break
+            if market.ticker in open_tickers:
+                logger.debug(
+                    "TradingBot: skipping %s — already have open position",
+                    market.ticker,
+                )
+                skipped += 1
+                continue
             try:
                 candidate = self._evaluate_market(market, metars)
                 if candidate is not None:
@@ -658,8 +683,7 @@ class TradingBot:
             if decision.is_halt:
                 self._halt = True
                 send_error_alert(f"PERMANENT HALT: {decision.reason}")
-            elif decision.is_pause:
-                send_error_alert(f"Trading paused: {decision.reason}")
+            # is_pause is handled once per cycle in _check_pause() — no alert here.
             return None
 
         return TradeCandidate(
@@ -928,6 +952,53 @@ class TradingBot:
                     city, obs.temp_f, dist, low_f, high_f,
                 )
                 return True
+
+        return False
+
+    # ------------------------------------------------------------------
+    # Cycle-level pause guard
+    # ------------------------------------------------------------------
+
+    def _check_pause(self) -> bool:
+        """
+        Return True if risk conditions require skipping all new entries this cycle.
+
+        Uses a zero-cost probe through check_trade() so the pause logic stays
+        entirely inside risk_manager — no duplication here.
+
+        Pause conditions (daily loss limit, consecutive losses) are portfolio-level:
+        if one market is paused, all are paused.  Checking once per cycle instead
+        of once per market means the Telegram alert fires at most once per calendar
+        day rather than once per market per cycle.
+
+        Halt conditions (drawdown, min-bankroll) are also handled here and flip
+        self._halt, which prevents future cycles from running.
+
+        Exit-condition checks (_check_exit_conditions) still run even when paused
+        so we can close losing positions during a pause.
+        """
+        portfolio = self._build_portfolio()
+        # A zero-cost probe reaches the pause/halt checks (checks 1-4) without
+        # triggering the per-trade size/exposure rejections (checks 5-7).
+        probe = TradeRequest(ticker="__probe__", city="chicago", side="YES", cost_cents=0)
+        decision = check_trade(probe, portfolio)
+
+        if decision.is_halt:
+            self._halt = True
+            send_error_alert(f"PERMANENT HALT: {decision.reason}")
+            return True
+
+        if decision.is_pause:
+            today = date.today()
+            if self._pause_alerted_date != today:
+                self._pause_alerted_date = today
+                send_error_alert(f"Trading paused for today: {decision.reason}")
+                logger.warning("_check_pause: paused — %s", decision.reason)
+            else:
+                logger.info(
+                    "_check_pause: still paused (alert already sent today)"
+                )
+            return True
 
         return False
 
