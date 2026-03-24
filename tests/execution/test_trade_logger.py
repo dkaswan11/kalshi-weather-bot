@@ -289,3 +289,64 @@ def test_state_persists_across_logger_instances(tmp_path):
 
     tl2 = TradeLogger(db_path=db)
     assert tl2.get_state("session_key") == "hello"
+
+
+# ---------------------------------------------------------------------------
+# reset_paper_trades
+# ---------------------------------------------------------------------------
+
+def test_reset_paper_trades_deletes_paper_trades(tmp_path):
+    """All paper trades and their outcomes are removed after reset."""
+    tl = _make_logger(tmp_path)
+    tid = _log_one(tl, mode="paper")
+    tl.log_outcome(tid, result="yes", won=True, pnl_cents=50.0)
+
+    tl.reset_paper_trades(50000)
+
+    assert tl.get_all_trades(mode="paper") == []
+
+
+def test_reset_paper_trades_preserves_live_trades(tmp_path):
+    """Live trades must not be touched by the paper reset."""
+    tl = _make_logger(tmp_path)
+    _log_one(tl, mode="paper")
+    live_id = _log_one(tl, mode="live")
+
+    tl.reset_paper_trades(50000)
+
+    live_trades = tl.get_all_trades(mode="live")
+    assert len(live_trades) == 1
+    assert live_trades[0].id == live_id
+
+
+def test_reset_paper_trades_resets_balance(tmp_path):
+    """Balance state key is set to the supplied starting balance."""
+    tl = _make_logger(tmp_path)
+    tl.set_state("paper_balance_cents", "12345")
+
+    tl.reset_paper_trades(50000)
+
+    assert tl.get_state("paper_balance_cents") == "50000"
+
+
+def test_reset_paper_trades_returns_counts(tmp_path):
+    """Return dict contains correct deleted-row counts."""
+    tl = _make_logger(tmp_path)
+    tid1 = _log_one(tl, mode="paper")
+    tid2 = _log_one(tl, mode="paper")
+    tl.log_outcome(tid1, result="yes", won=True, pnl_cents=10.0)
+    tl.log_outcome(tid2, result="no",  won=False, pnl_cents=-10.0)
+
+    result = tl.reset_paper_trades(50000)
+
+    assert result["trades_deleted"] == 2
+    assert result["outcomes_deleted"] == 2
+    assert result["balance_cents"] == 50000
+
+
+def test_reset_paper_trades_empty_db_is_safe(tmp_path):
+    """reset_paper_trades on a fresh DB with no trades should not raise."""
+    tl = _make_logger(tmp_path)
+    result = tl.reset_paper_trades(50000)
+    assert result["trades_deleted"] == 0
+    assert result["outcomes_deleted"] == 0

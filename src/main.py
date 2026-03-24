@@ -1416,6 +1416,14 @@ def parse_args() -> argparse.Namespace:
         default="paper",
         help="Trading mode. Defaults to paper (simulated). 'live' places real orders.",
     )
+    parser.add_argument(
+        "--reset-paper",
+        action="store_true",
+        help=(
+            "Delete all paper trade history and reset the paper balance to "
+            "STARTING_BANKROLL_CENTS, then exit. Does not start the bot."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1427,6 +1435,18 @@ def main() -> None:
     )
 
     args = parse_args()
+
+    # --reset-paper: wipe paper trade history and exit — no bot startup needed.
+    if args.reset_paper:
+        trade_logger = TradeLogger()
+        result = trade_logger.reset_paper_trades(settings.STARTING_BANKROLL_CENTS)
+        print(
+            f"Paper trading reset complete.\n"
+            f"  Trades deleted:   {result['trades_deleted']}\n"
+            f"  Outcomes deleted: {result['outcomes_deleted']}\n"
+            f"  Balance reset to: ${result['balance_cents'] / 100:.2f}"
+        )
+        sys.exit(0)
 
     # Gate consistency check (before touching any APIs).
     if args.mode == "live" and not settings.IS_LIVE:

@@ -405,6 +405,41 @@ class TradeLogger:
             rows = conn.execute(sql, params).fetchall()
         return [_row_to_trade(r) for r in rows]
 
+    def reset_paper_trades(self, starting_balance_cents: int) -> dict:
+        """
+        Delete all paper trade history and reset the paper balance.
+
+        Removes all rows from trade_outcomes and trades where mode='paper',
+        then resets state.paper_balance_cents to starting_balance_cents.
+
+        Returns a dict with counts of deleted rows so the caller can log a
+        confirmation message.
+        """
+        with self._conn() as conn:
+            outcome_count = conn.execute(
+                "DELETE FROM trade_outcomes WHERE trade_id IN "
+                "(SELECT id FROM trades WHERE mode='paper')"
+            ).rowcount
+            trade_count = conn.execute(
+                "DELETE FROM trades WHERE mode='paper'"
+            ).rowcount
+            conn.execute(
+                "INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)",
+                ("paper_balance_cents", str(starting_balance_cents)),
+            )
+
+        logger.info(
+            "reset_paper_trades: deleted %d trades, %d outcomes — "
+            "balance reset to %d¢ ($%.2f)",
+            trade_count, outcome_count,
+            starting_balance_cents, starting_balance_cents / 100,
+        )
+        return {
+            "trades_deleted": trade_count,
+            "outcomes_deleted": outcome_count,
+            "balance_cents": starting_balance_cents,
+        }
+
     # ------------------------------------------------------------------
     # Connection helper
     # ------------------------------------------------------------------
