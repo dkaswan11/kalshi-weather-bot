@@ -394,6 +394,24 @@ class TradeLogger:
             ).fetchone()
         return _row_to_trade(row) if row else None
 
+    def get_todays_tickers(self, mode: Optional[str] = None) -> set[str]:
+        """
+        Return all distinct tickers that had a trade logged today (UTC).
+
+        Includes open, exited, and settled trades — anything logged since
+        midnight UTC. Used to prevent re-entering a ticker that was already
+        traded today, even if the position was subsequently closed.
+        """
+        today = datetime.now(timezone.utc).date().isoformat()
+        sql = "SELECT DISTINCT ticker FROM trades WHERE logged_at LIKE ?"
+        params: list = [f"{today}%"]
+        if mode:
+            sql += " AND mode = ?"
+            params.append(mode)
+        with self._conn() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return {row[0] for row in rows}
+
     def get_all_trades(self, mode: Optional[str] = None) -> list[TradeRecord]:
         sql = "SELECT * FROM trades"
         params: list = []

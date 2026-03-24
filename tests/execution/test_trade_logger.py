@@ -350,3 +350,44 @@ def test_reset_paper_trades_empty_db_is_safe(tmp_path):
     result = tl.reset_paper_trades(50000)
     assert result["trades_deleted"] == 0
     assert result["outcomes_deleted"] == 0
+
+
+# ---------------------------------------------------------------------------
+# get_todays_tickers
+# ---------------------------------------------------------------------------
+
+def test_get_todays_tickers_includes_open_trade(tmp_path):
+    """An open (unsettled) trade logged today appears in todays_tickers."""
+    tl = _make_logger(tmp_path)
+    _log_one(tl, ticker="KXHIGHCHI-26JUL15-B72.5", mode="paper")
+    assert "KXHIGHCHI-26JUL15-B72.5" in tl.get_todays_tickers(mode="paper")
+
+
+def test_get_todays_tickers_includes_exited_trade(tmp_path):
+    """An exited trade logged today still appears in todays_tickers."""
+    tl = _make_logger(tmp_path)
+    tid = _log_one(tl, ticker="KXHIGHCHI-26JUL15-B72.5", mode="paper", status="exited")
+    tl.log_outcome(tid, result="exited", won=False, pnl_cents=-50.0)
+    assert "KXHIGHCHI-26JUL15-B72.5" in tl.get_todays_tickers(mode="paper")
+
+
+def test_get_todays_tickers_excludes_live_in_paper_query(tmp_path):
+    """A live trade doesn't appear when querying mode='paper'."""
+    tl = _make_logger(tmp_path)
+    _log_one(tl, ticker="KXHIGHCHI-26JUL15-B72.5", mode="live")
+    assert "KXHIGHCHI-26JUL15-B72.5" not in tl.get_todays_tickers(mode="paper")
+
+
+def test_get_todays_tickers_returns_empty_for_fresh_db(tmp_path):
+    """No trades logged → empty set."""
+    tl = _make_logger(tmp_path)
+    assert tl.get_todays_tickers() == set()
+
+
+def test_get_todays_tickers_deduplicates_same_ticker(tmp_path):
+    """Multiple trades on the same ticker return it only once."""
+    tl = _make_logger(tmp_path)
+    _log_one(tl, ticker="KXHIGHCHI-26JUL15-B72.5", mode="paper")
+    _log_one(tl, ticker="KXHIGHCHI-26JUL15-B72.5", mode="paper")
+    result = tl.get_todays_tickers(mode="paper")
+    assert result == {"KXHIGHCHI-26JUL15-B72.5"}

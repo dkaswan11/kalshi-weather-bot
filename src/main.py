@@ -340,6 +340,13 @@ def _best_per_city_date(candidates: list[TradeCandidate]) -> list[TradeCandidate
 # TradingBot — encapsulates state and per-cycle logic
 # ---------------------------------------------------------------------------
 
+# After an early exit, block re-entry on the same city for this many seconds.
+# Rationale: if the model was wrong enough to trigger an exit, conditions at
+# that location are clearly uncertain — don't immediately re-enter a different
+# bracket for the same city.
+_CITY_EXIT_COOLDOWN_SECONDS = 2 * 60 * 60  # 2 hours
+
+
 class TradingBot:
     """
     Runs the continuous trading loop.
@@ -374,6 +381,13 @@ class TradingBot:
         # one 5-minute cycle. Caching here cuts ~95% of Open-Meteo API calls
         # and eliminates the main source of per-cycle latency.
         self._ensemble_cache: dict[tuple[float, float], EnsembleForecast] = {}
+
+        # City-level exit cooldown — maps city name → UTC datetime when the
+        # cooldown expires. After an early exit for a city, we block all new
+        # entries for that city for _CITY_EXIT_COOLDOWN_SECONDS (2 hours).
+        # This lives in memory (not the DB) so it resets on bot restart, which
+        # is fine — a restart is itself a reset of conditions.
+        self._city_exit_cooldowns: dict[str, datetime] = {}
 
     # ------------------------------------------------------------------
     # Public: start the loop
@@ -466,13 +480,13 @@ class TradingBot:
         if self._check_pause():
             return
 
-        # Build the set of tickers we already hold open positions on.
-        # A market that already has an open position should never be re-entered —
-        # _best_per_city_date only deduplicates within a single cycle, not across
-        # consecutive cycles where the previous position is still open.
-        open_tickers: set[str] = {
-            t.ticker for t in self._logger.get_open_trades(mode=self.mode)
-        }
+        # Build the set of tickers already traded today (open, exited, or
+        # settled). Checking only open positions was insufficient — after an
+        # early exit the position closes and the ticker re-appeared on the next
+        # cycle, causing the bot to re-enter the same market repeatedly.
+        todays_tickers: set[str] = self._logger.get_todays_tickers(mode=self.mode)
+
+        now_utc = datetime.now(timezone.utc)
 
         # Phase 1 — evaluate every market, collect trade candidates.
         candidates: list[TradeCandidate] = []
@@ -483,13 +497,26 @@ class TradingBot:
                     "TradingBot: HALT triggered mid-cycle — skipping remaining markets."
                 )
                 break
-            if market.ticker in open_tickers:
+            if market.ticker in todays_tickers:
                 logger.debug(
-                    "TradingBot: skipping %s — already have open position",
+                    "TradingBot: skipping %s — already traded today",
                     market.ticker,
                 )
                 skipped += 1
                 continue
+            # Check city-level exit cooldown — skip all brackets for a city
+            # that had an early exit in the last 2 hours.
+            parsed_for_cooldown = parse_ticker(market.ticker)
+            if parsed_for_cooldown:
+                city_cd = parsed_for_cooldown["city"]
+                cooldown_until = self._city_exit_cooldowns.get(city_cd)
+                if cooldown_until and now_utc < cooldown_until:
+                    logger.info(
+                        "TradingBot: skipping %s — city=%s in exit cooldown until %s",
+                        market.ticker, city_cd, cooldown_until.isoformat(),
+                    )
+                    skipped += 1
+                    continue
             try:
                 candidate = self._evaluate_market(market, metars)
                 if candidate is not None:
@@ -1123,6 +1150,17 @@ class TradingBot:
                 did_exit = self._evaluate_exit(trade, market_by_ticker, metars)
                 if did_exit:
                     exited += 1
+                    # Block re-entry for this city for 2 hours — if the model
+                    # was wrong enough to trigger an exit, conditions there are
+                    # clearly uncertain.
+                    cooldown_until = datetime.now(timezone.utc) + timedelta(
+                        seconds=_CITY_EXIT_COOLDOWN_SECONDS
+                    )
+                    self._city_exit_cooldowns[trade.city] = cooldown_until
+                    logger.info(
+                        "_check_exit_conditions: city=%s exit cooldown set until %s",
+                        trade.city, cooldown_until.isoformat(),
+                    )
             except Exception as exc:
                 logger.warning(
                     "_check_exit_conditions: error on trade_id=%d %s — %s",

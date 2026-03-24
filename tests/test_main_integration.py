@@ -25,7 +25,7 @@ What IS tested:
 
 import pandas as pd
 import pytest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional
 from unittest.mock import MagicMock, patch
@@ -2005,3 +2005,95 @@ def test_best_per_city_date_guaranteed_beats_higher_edge_normal():
     result = _best_per_city_date([probabilistic, guaranteed])
     assert len(result) == 1
     assert result[0].is_guaranteed is True
+
+
+# ---------------------------------------------------------------------------
+# Bug fix: exited ticker re-entry prevention + city exit cooldown
+# ---------------------------------------------------------------------------
+
+def test_exited_ticker_skipped_after_early_exit(tmp_path):
+    """
+    After an early exit closes a position, that ticker must NOT be re-entered
+    on subsequent cycles. The previous fix (open_tickers) failed here because
+    closing a position removes it from open positions. Now we use todays_tickers
+    which includes all trades logged today regardless of status.
+    """
+    bot, mock_client = _bot_with_mocks(tmp_path)
+
+    ticker = "KXHIGHCHI-26JUL15-B72.5"
+    market = _market(ticker=ticker, yes_ask=35, no_ask=65, yes_bid=33)
+
+    # Simulate a trade that was placed and then early-exited today.
+    trade_id = bot._logger.log_trade(
+        mode="paper", ticker=ticker, city="chicago",
+        side="YES", price_cents=35, quantity=5, total_cost_cents=175,
+        edge=0.20, p_model=0.75, reason="initial", status="exited",
+    )
+    bot._logger.log_outcome(trade_id, result="exited", won=False, pnl_cents=-50.0)
+
+    mock_client.get_markets.return_value = [market]
+    mock_client.get_market_result.return_value = None
+
+    send_trade_mock = MagicMock()
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket()), \
+         patch("src.main.fetch_multiple_metars", return_value={}), \
+         patch("src.main.send_trade_alert", send_trade_mock), \
+         patch("src.main.send_error_alert"):
+        bot._run_cycle()
+
+    # No new trade — ticker already appears in todays_tickers.
+    send_trade_mock.assert_not_called()
+
+
+def test_city_exit_cooldown_blocks_different_bracket(tmp_path):
+    """
+    After an early exit sets a city cooldown, other brackets for the SAME city
+    must be skipped for 2 hours — even though their tickers are not in todays_tickers.
+    """
+    bot, mock_client = _bot_with_mocks(tmp_path)
+
+    # Set the cooldown directly (simulating a recent early exit).
+    cooldown_until = datetime.now(timezone.utc) + timedelta(hours=1)
+    bot._city_exit_cooldowns["chicago"] = cooldown_until
+
+    # A different bracket for chicago that was NOT traded today.
+    new_ticker = "KXHIGHCHI-26JUL15-B74.5"
+    market = _market(ticker=new_ticker, yes_ask=35, no_ask=65, yes_bid=33)
+    mock_client.get_markets.return_value = [market]
+    mock_client.get_market_result.return_value = None
+
+    send_trade_mock = MagicMock()
+    with patch("src.main.fetch_ensemble", return_value=_ensemble_all_in_bracket(low_f=74.0, high_f=75.0)), \
+         patch("src.main.fetch_multiple_metars", return_value={}), \
+         patch("src.main.send_trade_alert", send_trade_mock), \
+         patch("src.main.send_error_alert"):
+        bot._run_cycle()
+
+    # Blocked by city cooldown — no new trade.
+    send_trade_mock.assert_not_called()
+
+
+def test_city_cooldown_expired_allows_reentry(tmp_path):
+    """
+    Once the city cooldown expires, the market is evaluated again (not skipped).
+    """
+    bot, mock_client = _bot_with_mocks(tmp_path)
+
+    # Set an already-expired cooldown.
+    expired_at = datetime.now(timezone.utc) - timedelta(hours=3)
+    bot._city_exit_cooldowns["chicago"] = expired_at
+
+    ticker = "KXHIGHCHI-26JUL15-B74.5"
+    market = _market(ticker=ticker, yes_ask=35, no_ask=65, yes_bid=33)
+    mock_client.get_markets.return_value = [market]
+    mock_client.get_market_result.return_value = None
+
+    ensemble_mock = MagicMock(return_value=_ensemble_all_in_bracket(low_f=74.0, high_f=75.0))
+    with patch("src.main.fetch_ensemble", ensemble_mock), \
+         patch("src.main.fetch_multiple_metars", return_value={}), \
+         patch("src.main.send_trade_alert"), \
+         patch("src.main.send_error_alert"):
+        bot._run_cycle()
+
+    # Cooldown expired — ensemble was fetched, meaning the market was evaluated.
+    ensemble_mock.assert_called()
